@@ -431,6 +431,7 @@ where
     A: AsyncRead + AsyncWrite + Unpin + ?Sized,
 {
     let mut socket2 = timeout(DEFAULT_CONNECT_TIMEOUT, TcpStream::connect(&server_addr)).await??;
+    let _ = socket2.set_nodelay(true);
     log::debug!("connected to server {}", server_addr);
 
     let is_aead2022 = cipher.is_aead2022();
