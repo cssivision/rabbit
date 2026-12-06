@@ -18,6 +18,9 @@ getopts = "0.2"
 rand = "0.10"
 md5 = "0.8"
 awak = "0.2.45"
+hyper = { version = "1", features = ["client", "server", "http1"] }
+http-body-util = "0.1"
+hyper-rt = "0.1"
 dns-resolver = { version = "0.2", default-features = false, features = ["awak-runtime"] }
 aes = "0.9"
 camellia = "0.2"

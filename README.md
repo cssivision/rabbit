@@ -49,6 +49,35 @@ compatible with rabbit versions before the 2022 UDP work**:
 The server side has been tested against other shadowsocks implementations for
 all three 2022 methods over UDP.
 
+## SOCKS5 and HTTP on one local port
+
+Each `[[client]]` listener speaks both SOCKS5 and HTTP. The protocol is picked
+from the first byte: `0x05` starts a SOCKS5 handshake; every other connection
+is handed to the HTTP proxy parser.
+
+Plain `http://` requests are forwarded straight to the rabbit server over the
+encrypted stream, which dials the origin. `CONNECT` requests become opaque
+tunnels, so HTTPS works unchanged.
+
+One upstream connection is opened per plain HTTP request and the request is
+sent with `Connection: close`; a client-side connection may still carry
+requests for several origins. A `CONNECT` tunnel always opens a fresh
+encrypted connection.
+
+```toml
+[[client]]
+local_addr = "127.0.0.1:1080"
+server_addr = "example.com:8388"
+password = "password"
+method = "aes-128-gcm"
+```
+
+```sh
+curl -x http://127.0.0.1:1080 http://example.com/
+curl -x http://127.0.0.1:1080 https://example.com/   # CONNECT tunnel
+curl --socks5-hostname 127.0.0.1:1080 http://example.com/
+```
+
 # Supported ciphers
 
 | Family | Methods |

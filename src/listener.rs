@@ -129,3 +129,65 @@ impl Listener {
         }
     }
 }
+
+/// A stream that replays one already-consumed byte before reading from its
+/// inner stream.
+///
+/// The local listener peeks at the first byte to tell HTTP from SOCKS5; the
+/// protocol handler that gets picked still has to see that byte.
+pub struct Prefixed<S> {
+    inner: S,
+    prefix: Option<u8>,
+}
+
+impl<S> Prefixed<S> {
+    pub fn new(inner: S, byte: u8) -> Self {
+        Prefixed {
+            inner,
+            prefix: Some(byte),
+        }
+    }
+}
+
+impl<S> AsyncRead for Prefixed<S>
+where
+    S: AsyncRead + Unpin,
+{
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut [u8],
+    ) -> Poll<io::Result<usize>> {
+        let this = self.as_mut().get_mut();
+        if let Some(byte) = this.prefix.take() {
+            if buf.is_empty() {
+                this.prefix = Some(byte);
+                return Poll::Ready(Ok(0));
+            }
+            buf[0] = byte;
+            return Poll::Ready(Ok(1));
+        }
+        Pin::new(&mut this.inner).poll_read(cx, buf)
+    }
+}
+
+impl<S> AsyncWrite for Prefixed<S>
+where
+    S: AsyncWrite + Unpin,
+{
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.as_mut().get_mut().inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.as_mut().get_mut().inner).poll_flush(cx)
+    }
+
+    fn poll_close(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.as_mut().get_mut().inner).poll_close(cx)
+    }
+}
