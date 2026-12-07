@@ -17,7 +17,7 @@ env_logger = "0.11"
 getopts = "0.2"
 rand = "0.10"
 md5 = "0.8"
-awak = "0.2.46"
+awak = "0.2.47"
 hyper = { version = "1", features = ["client", "server", "http1"] }
 http-body-util = "0.1"
 hyper-rt = "0.1"
