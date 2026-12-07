@@ -62,6 +62,15 @@ pub enum Stream {
     Unix(UnixStream),
 }
 
+impl Stream {
+    pub async fn peek(&self, buf: &mut [u8]) -> io::Result<usize> {
+        match self {
+            Stream::Tcp(stream) => stream.peek(buf).await,
+            Stream::Unix(stream) => stream.peek(buf).await,
+        }
+    }
+}
+
 impl AsyncRead for Stream {
     fn poll_read(
         mut self: Pin<&mut Self>,

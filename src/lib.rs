@@ -7,7 +7,6 @@ pub mod local;
 pub mod redir;
 pub mod resolver;
 pub mod server;
-pub mod socks5;
 pub mod udp2022;
 pub mod udp_legacy;
 pub mod util;
@@ -35,9 +34,9 @@ const MAX_MESSAGE_AGE_SECONDS: u64 = 30;
 /// This struct wraps an underlying async stream and applies encryption on writes and
 /// decryption on reads using the provided cipher. It implements `AsyncRead` and `AsyncWrite`
 /// to seamlessly integrate with async I/O operations.
-pub(crate) struct CipherStream<'a, A: ?Sized> {
+pub(crate) struct CipherStream<A> {
     /// The underlying async stream (e.g., TCP stream)
-    stream: &'a mut A,
+    stream: A,
     /// Shared cipher instance for encryption/decryption operations
     cipher: Arc<Mutex<Cipher>>,
     /// Reader state for handling decryption during read operations
@@ -89,18 +88,18 @@ enum ServerType {
     Remote,
 }
 
-impl<'a, A: ?Sized> CipherStream<'a, A> {
+impl<A> CipherStream<A> {
     /// Create a new cipher stream for local server.
-    pub fn local(cipher: Cipher, stream: &'a mut A) -> Self {
+    pub fn local(cipher: Cipher, stream: A) -> Self {
         Self::new(cipher, stream, ServerType::Local)
     }
 
     /// Create a new cipher stream for remote server.
-    pub fn remote(cipher: Cipher, stream: &'a mut A) -> Self {
+    pub fn remote(cipher: Cipher, stream: A) -> Self {
         Self::new(cipher, stream, ServerType::Remote)
     }
 
-    fn new(cipher: Cipher, stream: &'a mut A, server_type: ServerType) -> Self {
+    fn new(cipher: Cipher, stream: A, server_type: ServerType) -> Self {
         let (s1, s2) = match server_type {
             ServerType::Local => (StreamType::Response, StreamType::Request),
             ServerType::Remote => (StreamType::Request, StreamType::Response),
@@ -418,9 +417,9 @@ where
     Poll::Ready(Ok(buf.len()))
 }
 
-impl<A> AsyncRead for CipherStream<'_, A>
+impl<A> AsyncRead for CipherStream<A>
 where
-    A: AsyncRead + Unpin + ?Sized,
+    A: AsyncRead + Unpin,
 {
     fn poll_read(
         mut self: Pin<&mut Self>,
@@ -505,9 +504,9 @@ where
     }
 }
 
-impl<A> AsyncWrite for CipherStream<'_, A>
+impl<A> AsyncWrite for CipherStream<A>
 where
-    A: AsyncWrite + Unpin + ?Sized,
+    A: AsyncWrite + Unpin,
 {
     fn poll_write(
         mut self: Pin<&mut Self>,
