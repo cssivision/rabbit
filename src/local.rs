@@ -278,6 +278,7 @@ pub(crate) async fn connect_server(
         rawaddr.extend_from_slice(&padding);
     }
     socket.write_all(&rawaddr).await?;
+    socket.flush().await?;
     Ok(socket)
 }
 
