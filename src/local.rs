@@ -1,14 +1,13 @@
 use std::io;
 use std::net::SocketAddr;
-use std::sync::Arc;
 use std::time::Duration;
 
 use awak::net::TcpStream;
 use awak::time::timeout;
 use awak::util::{IdleTimeout, copy_bidirectional_with_sizes};
 use bytes::{Bytes, BytesMut};
-use futures_util::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use http_body_util::{BodyExt, Empty, Full, combinators::BoxBody};
+use futures_util::AsyncWriteExt;
+use http_body_util::{Either, Full};
 use hyper::body::Incoming;
 use hyper::header::{CONNECTION, HOST, HeaderName, HeaderValue};
 use hyper::http::uri::Authority;
@@ -20,7 +19,7 @@ use hyper_rt::{HyperIo, HyperTimer};
 use crate::CipherStream;
 use crate::cipher::Cipher;
 use crate::config;
-use crate::listener::{Listener, Prefixed, Stream};
+use crate::listener::{Listener, Stream};
 use crate::util::{COPY_BUFFER_SIZE, generate_raw_addr, socks5_handshake, v5};
 use crate::{DEFAULT_CHECK_INTERVAL, DEFAULT_IDLE_TIMEOUT};
 
@@ -70,10 +69,9 @@ impl Service {
         );
         loop {
             let socket = listener.accept().await?;
-            let cipher = cipher.reset();
-            let server_addr = self.config.server_addr;
+            let connection = ProxyConnection::new(self.config.server_addr, cipher.reset(), socket);
             awak::spawn(async move {
-                if let Err(e) = handle_connection(server_addr, cipher, socket).await {
+                if let Err(e) = connection.serve().await {
                     log::error!("failed to proxy; error={}", e);
                 }
             })
@@ -82,183 +80,181 @@ impl Service {
     }
 }
 
-/// Dispatch one accepted connection to the SOCKS5 or HTTP front end.
-///
-/// SOCKS5 starts with the version byte (0x05); every other connection is handed
-/// to hyper, whose parser decides whether the request is valid HTTP. The peeked
-/// byte is replayed to the selected handler.
-async fn handle_connection(
+struct ProxyConnection {
     server_addr: SocketAddr,
     cipher: Cipher,
-    mut socket: Stream,
-) -> io::Result<()> {
-    let mut first = [0u8; 1];
-    match timeout(FIRST_BYTE_TIMEOUT, socket.read_exact(&mut first)).await {
-        Ok(Ok(())) => {}
-        Ok(Err(e)) => return Err(e),
-        Err(_) => {
-            log::debug!("closing idle connection: no first byte within timeout");
-            return Ok(());
+    socket: Stream,
+}
+
+impl ProxyConnection {
+    fn new(server_addr: SocketAddr, cipher: Cipher, socket: Stream) -> Self {
+        Self {
+            server_addr,
+            cipher,
+            socket,
         }
     }
-    let mut socket = Prefixed::new(socket, first[0]);
-    if first[0] == v5::VERSION {
-        socks5_proxy(server_addr, cipher, &mut socket)
-            .await
-            .map(|_| ())
-    } else {
-        http_proxy(socket, server_addr, cipher).await
+
+    /// Dispatch one accepted connection to the SOCKS5 or HTTP front end.
+    ///
+    /// SOCKS5 starts with the version byte (0x05); every other connection is handed
+    /// to hyper, whose parser decides whether the request is valid HTTP. Peeking
+    /// leaves the first byte available to the selected handler.
+    async fn serve(self) -> io::Result<()> {
+        let mut first = [0u8; 1];
+        let peeked = timeout(FIRST_BYTE_TIMEOUT, self.socket.peek(&mut first)).await??;
+        if peeked == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "connection closed before sending a request",
+            ));
+        }
+
+        if first[0] == v5::VERSION {
+            self.serve_socks5().await
+        } else {
+            self.serve_http().await
+        }
     }
-}
 
-/// Serve an HTTP proxy connection.
-///
-/// `http` owns the HTTP framing; this function decides what each request does:
-/// dial the rabbit server and either relay a `CONNECT` tunnel or forward a
-/// plain request over a hyper client connection.
-pub(crate) async fn http_proxy<S>(
-    stream: S,
-    server_addr: SocketAddr,
-    cipher: Cipher,
-) -> io::Result<()>
-where
-    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
-{
-    let cipher = Arc::new(cipher);
-    let service = service_fn(move |req: Request<Incoming>| {
-        let cipher = cipher.clone();
-        async move {
-            let response = if req.method() == Method::CONNECT {
-                handle_connect(req, server_addr, &cipher).await
-            } else {
-                handle_forward(req, server_addr, &cipher).await
-            };
-            Ok::<_, hyper::Error>(response)
-        }
-    });
+    async fn serve_socks5(mut self) -> io::Result<()> {
+        let (host, port) = socks5_handshake(&mut self.socket, Duration::from_secs(3)).await?;
+        log::debug!("proxy to address: {}:{}", host, port);
 
-    http1::Builder::new()
-        .preserve_header_case(true)
-        .title_case_headers(true)
-        .timer(HyperTimer::new())
-        .serve_connection(HyperIo::new(stream), service)
-        .with_upgrades()
-        .await
-        .map_err(io::Error::other)
-}
+        let copy_chunk = self.cipher.max_payload_size();
+        let mut upstream = connect_server(self.server_addr, self.cipher, &host, port).await?;
 
-async fn handle_connect(
-    req: Request<Incoming>,
-    server_addr: SocketAddr,
-    cipher: &Cipher,
-) -> Response<ProxyBody> {
-    let Some((host, port)) = connect_target(&req) else {
-        return error_response(
-            StatusCode::BAD_REQUEST,
-            "CONNECT needs an authority-form target",
-        );
-    };
-    let upstream = match connect_server(server_addr, cipher.reset(), &host, port).await {
-        Ok(upstream) => upstream,
-        Err(e) => return io_error_response(&e),
-    };
+        let (n1, n2) = IdleTimeout::new(
+            copy_bidirectional_with_sizes(&mut self.socket, &mut upstream, copy_chunk),
+            DEFAULT_IDLE_TIMEOUT,
+            DEFAULT_CHECK_INTERVAL,
+        )
+        .await??;
+        log::debug!("proxy local => remote: {}, remote => local: {:?}", n1, n2);
+        Ok(())
+    }
 
-    awak::spawn(async move {
-        match hyper::upgrade::on(req).await {
-            Ok(upgraded) => {
-                let mut client = HyperIo::new(upgraded);
-                let mut upstream = upstream;
-                let copy =
-                    copy_bidirectional_with_sizes(&mut client, &mut upstream, COPY_BUFFER_SIZE);
-                if let Err(e) =
-                    IdleTimeout::new(copy, DEFAULT_IDLE_TIMEOUT, DEFAULT_CHECK_INTERVAL).await
-                {
-                    log::debug!("CONNECT tunnel closed: {}", e);
-                }
-            }
-            Err(e) => log::debug!("CONNECT upgrade failed: {}", e),
-        }
-    })
-    .detach();
-
-    empty_ok()
-}
-
-async fn handle_forward(
-    req: Request<Incoming>,
-    server_addr: SocketAddr,
-    cipher: &Cipher,
-) -> Response<ProxyBody> {
-    let Some((host, port, outgoing)) = forward_request(req) else {
-        return error_response(
-            StatusCode::BAD_REQUEST,
-            "cannot determine the request target",
-        );
-    };
-    let upstream = match connect_server(server_addr, cipher.reset(), &host, port).await {
-        Ok(upstream) => upstream,
-        Err(e) => return io_error_response(&e),
-    };
-
-    let (mut sender, connection) =
-        match hyper::client::conn::http1::handshake(HyperIo::new(upstream)).await {
-            Ok(pair) => pair,
-            Err(e) => {
-                log::error!("failed to handshake with rabbit server: {}", e);
-                return error_response(StatusCode::BAD_GATEWAY, "cannot reach the rabbit server");
-            }
+    /// Serve an HTTP proxy connection.
+    ///
+    /// `http` owns the HTTP framing; this function decides what each request does:
+    /// dial the rabbit server and either relay a `CONNECT` tunnel or forward a
+    /// plain request over a hyper client connection.
+    async fn serve_http(self) -> io::Result<()> {
+        let proxy = HttpProxy {
+            server_addr: self.server_addr,
+            cipher: self.cipher,
         };
-    awak::spawn(async move {
-        if let Err(e) = connection.await {
-            log::debug!("upstream connection closed: {}", e);
-        }
-    })
-    .detach();
+        let service = service_fn(|req| proxy.handle_request(req));
 
-    match sender.send_request(outgoing).await {
-        Ok(response) => into_response(response),
-        Err(e) => {
-            log::debug!("upstream request to {}:{} failed: {}", host, port, e);
-            error_response(StatusCode::BAD_GATEWAY, "upstream request failed")
-        }
+        http1::Builder::new()
+            .preserve_header_case(true)
+            .title_case_headers(true)
+            .timer(HyperTimer::new())
+            .serve_connection(HyperIo::new(self.socket), service)
+            .with_upgrades()
+            .await
+            .map_err(io::Error::other)
     }
 }
 
-async fn socks5_proxy<A>(
+struct HttpProxy {
     server_addr: SocketAddr,
     cipher: Cipher,
-    socket1: &mut A,
-) -> io::Result<(u64, u64)>
-where
-    A: AsyncRead + AsyncWrite + Unpin + ?Sized,
-{
-    let (host, port) = socks5_handshake(socket1, Duration::from_secs(3)).await?;
-    log::debug!("proxy to address: {}:{}", host, port);
+}
 
-    let mut socket2 = timeout(DEFAULT_CONNECT_TIMEOUT, TcpStream::connect(&server_addr)).await??;
-    let _ = socket2.set_nodelay(true);
-    log::debug!("connected to server {}", server_addr);
-
-    let is_aead2022 = cipher.is_aead2022();
-    let copy_chunk = cipher.max_payload_size();
-    let mut socket2 = CipherStream::local(cipher, &mut socket2);
-
-    let mut rawaddr = generate_raw_addr(&host, port);
-    if is_aead2022 {
-        let padding = BytesMut::zeroed(16);
-        rawaddr.extend_from_slice(&u16::to_be_bytes(padding.len() as u16));
-        rawaddr.extend_from_slice(&padding);
+impl HttpProxy {
+    async fn handle_request(
+        &self,
+        req: Request<Incoming>,
+    ) -> Result<Response<Either<Incoming, Full<Bytes>>>, hyper::Error> {
+        let response = if req.method() == Method::CONNECT {
+            self.handle_connect(req).await
+        } else {
+            self.handle_forward(req).await
+        };
+        Ok(response)
     }
-    socket2.write_all(&rawaddr).await?;
 
-    let (n1, n2) = IdleTimeout::new(
-        copy_bidirectional_with_sizes(socket1, &mut socket2, copy_chunk),
-        DEFAULT_IDLE_TIMEOUT,
-        DEFAULT_CHECK_INTERVAL,
-    )
-    .await??;
-    log::debug!("proxy local => remote: {}, remote => local: {:?}", n1, n2);
-    Ok((n1, n2))
+    async fn handle_connect(
+        &self,
+        req: Request<Incoming>,
+    ) -> Response<Either<Incoming, Full<Bytes>>> {
+        let Some((host, port)) = connect_target(&req) else {
+            return error_response(
+                StatusCode::BAD_REQUEST,
+                "CONNECT needs an authority-form target",
+            );
+        };
+        let upstream =
+            match connect_server(self.server_addr, self.cipher.reset(), &host, port).await {
+                Ok(upstream) => upstream,
+                Err(e) => return io_error_response(&e),
+            };
+
+        awak::spawn(async move {
+            match hyper::upgrade::on(req).await {
+                Ok(upgraded) => {
+                    let mut client = HyperIo::new(upgraded);
+                    let mut upstream = upstream;
+                    let copy =
+                        copy_bidirectional_with_sizes(&mut client, &mut upstream, COPY_BUFFER_SIZE);
+                    if let Err(e) =
+                        IdleTimeout::new(copy, DEFAULT_IDLE_TIMEOUT, DEFAULT_CHECK_INTERVAL).await
+                    {
+                        log::debug!("CONNECT tunnel closed: {}", e);
+                    }
+                }
+                Err(e) => log::debug!("CONNECT upgrade failed: {}", e),
+            }
+        })
+        .detach();
+
+        empty_ok()
+    }
+
+    async fn handle_forward(
+        &self,
+        req: Request<Incoming>,
+    ) -> Response<Either<Incoming, Full<Bytes>>> {
+        let Some((host, port, outgoing)) = forward_request(req) else {
+            return error_response(
+                StatusCode::BAD_REQUEST,
+                "cannot determine the request target",
+            );
+        };
+        let upstream =
+            match connect_server(self.server_addr, self.cipher.reset(), &host, port).await {
+                Ok(upstream) => upstream,
+                Err(e) => return io_error_response(&e),
+            };
+
+        let (mut sender, connection) =
+            match hyper::client::conn::http1::handshake(HyperIo::new(upstream)).await {
+                Ok(pair) => pair,
+                Err(e) => {
+                    log::error!("failed to handshake with rabbit server: {}", e);
+                    return error_response(
+                        StatusCode::BAD_GATEWAY,
+                        "cannot reach the rabbit server",
+                    );
+                }
+            };
+
+        awak::spawn(async move {
+            if let Err(e) = connection.await {
+                log::debug!("upstream connection closed: {}", e);
+            }
+        })
+        .detach();
+
+        match sender.send_request(outgoing).await {
+            Ok(response) => into_response(response),
+            Err(e) => {
+                log::debug!("upstream request to {}:{} failed: {}", host, port, e);
+                error_response(StatusCode::BAD_GATEWAY, "upstream request failed")
+            }
+        }
+    }
 }
 
 /// Open an encrypted connection to the rabbit server and announce `host:port`
@@ -284,8 +280,6 @@ pub(crate) async fn connect_server(
     socket.write_all(&rawaddr).await?;
     Ok(socket)
 }
-
-pub(crate) type ProxyBody = BoxBody<Bytes, hyper::Error>;
 
 /// Target of a `CONNECT` request, defaulting to port 443.
 pub(crate) fn connect_target(req: &Request<Incoming>) -> Option<(String, u16)> {
@@ -329,7 +323,9 @@ pub(crate) fn forward_request(req: Request<Incoming>) -> Option<(String, u16, Re
 }
 
 /// Strip hop-by-hop headers from an upstream response.
-pub(crate) fn into_response(response: Response<Incoming>) -> Response<ProxyBody> {
+pub(crate) fn into_response(
+    response: Response<Incoming>,
+) -> Response<Either<Incoming, Full<Bytes>>> {
     let (parts, body) = response.into_parts();
     let mut builder = Response::builder().status(parts.status);
     {
@@ -342,18 +338,16 @@ pub(crate) fn into_response(response: Response<Incoming>) -> Response<ProxyBody>
         }
     }
     builder
-        .body(body.boxed())
-        .expect("response with a boxed body")
+        .body(Either::Left(body))
+        .expect("response with an upstream body")
 }
 
 /// `200 OK` with an empty body, used to accept a `CONNECT` tunnel.
-pub(crate) fn empty_ok() -> Response<ProxyBody> {
-    let mut response = Response::new(empty_body());
-    *response.status_mut() = StatusCode::OK;
-    response
+pub(crate) fn empty_ok() -> Response<Either<Incoming, Full<Bytes>>> {
+    Response::new(Either::Right(Full::default()))
 }
 
-pub(crate) fn io_error_response(err: &io::Error) -> Response<ProxyBody> {
+pub(crate) fn io_error_response(err: &io::Error) -> Response<Either<Incoming, Full<Bytes>>> {
     let status = match err.kind() {
         io::ErrorKind::TimedOut => StatusCode::GATEWAY_TIMEOUT,
         _ => StatusCode::BAD_GATEWAY,
@@ -364,8 +358,12 @@ pub(crate) fn io_error_response(err: &io::Error) -> Response<ProxyBody> {
     )
 }
 
-pub(crate) fn error_response(status: StatusCode, message: &'static str) -> Response<ProxyBody> {
-    let mut response = Response::new(full_body(message));
+pub(crate) fn error_response(
+    status: StatusCode,
+    message: &'static str,
+) -> Response<Either<Incoming, Full<Bytes>>> {
+    let body = Full::new(Bytes::from_static(message.as_bytes()));
+    let mut response = Response::new(Either::Right(body));
     *response.status_mut() = status;
     response
 }
@@ -408,16 +406,4 @@ fn is_hop_by_hop(name: &HeaderName) -> bool {
             | "transfer-encoding"
             | "upgrade"
     )
-}
-
-fn empty_body() -> ProxyBody {
-    Empty::<Bytes>::new()
-        .map_err(|never| match never {})
-        .boxed()
-}
-
-fn full_body<T: Into<Bytes>>(chunk: T) -> ProxyBody {
-    Full::new(chunk.into())
-        .map_err(|never| match never {})
-        .boxed()
 }
