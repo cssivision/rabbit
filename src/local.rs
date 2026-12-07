@@ -16,7 +16,7 @@ use hyper::service::service_fn;
 use hyper::{Method, Request, Response, StatusCode};
 use hyper_rt::{HyperIo, HyperTimer};
 
-use crate::CipherStream;
+use crate::CryptoStream;
 use crate::cipher::Cipher;
 use crate::config;
 use crate::listener::{Listener, Stream};
@@ -264,13 +264,13 @@ pub(crate) async fn connect_server(
     cipher: Cipher,
     host: &str,
     port: u16,
-) -> io::Result<CipherStream<TcpStream>> {
+) -> io::Result<CryptoStream<TcpStream>> {
     let is_aead2022 = cipher.is_aead2022();
     let socket = timeout(DEFAULT_CONNECT_TIMEOUT, TcpStream::connect(&server_addr)).await??;
     let _ = socket.set_nodelay(true);
     log::debug!("connected to server {}", server_addr);
 
-    let mut socket = CipherStream::local(cipher, socket);
+    let mut socket = CryptoStream::local(cipher, socket);
     let mut rawaddr = generate_raw_addr(host, port);
     if is_aead2022 {
         let padding = BytesMut::zeroed(16);

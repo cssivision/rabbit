@@ -15,7 +15,7 @@ use futures_channel::mpsc::{Receiver, Sender, channel};
 use futures_util::{AsyncRead, AsyncReadExt, AsyncWrite, Stream, future::join};
 use lru_time_cache::LruCache;
 
-use crate::CipherStream;
+use crate::CryptoStream;
 use crate::cipher::Cipher;
 use crate::config::{self, Addr, Transport};
 use crate::listener::{self, Listener};
@@ -610,7 +610,7 @@ where
 {
     let is_aead2022 = cipher.is_aead2022();
     let copy_chunk = cipher.max_payload_size();
-    let socket1 = &mut CipherStream::remote(cipher, socket1);
+    let socket1 = &mut CryptoStream::remote(cipher, socket1);
     let (_, host, port) = timeout(DEFAULT_READ_ADDRESS_TIMEOUT, read_address(socket1))
         .await
         .map_err(|e| io::Error::other(format!("get addr info timeout: {e:?}")))?

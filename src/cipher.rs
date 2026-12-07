@@ -870,7 +870,7 @@ impl Cipher {
         // Never seed the decrypt seed from the *old* encrypt seed (all zeros
         // for a freshly built cipher): that silently made every UDP packet use
         // an all-zero salt. The real value comes from the wire frame
-        // (`CipherStream`) or from the UDP datagram header.
+        // (`CryptoStream`) or from the UDP datagram header.
         let mut encrypt_seed = self.encrypt_seed.zeroed_like();
         rand::fill(encrypt_seed.as_mut_bytes());
         let mut decrypt_seed = self.decrypt_seed.zeroed_like();

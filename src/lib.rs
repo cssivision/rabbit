@@ -34,7 +34,7 @@ const MAX_MESSAGE_AGE_SECONDS: u64 = 30;
 /// This struct wraps an underlying async stream and applies encryption on writes and
 /// decryption on reads using the provided cipher. It implements `AsyncRead` and `AsyncWrite`
 /// to seamlessly integrate with async I/O operations.
-pub(crate) struct CipherStream<A> {
+pub(crate) struct CryptoStream<A> {
     /// The underlying async stream (e.g., TCP stream)
     stream: A,
     /// Shared cipher instance for encryption/decryption operations
@@ -86,13 +86,13 @@ enum ServerType {
     Remote,
 }
 
-impl<A> CipherStream<A> {
-    /// Create a new cipher stream for local server.
+impl<A> CryptoStream<A> {
+    /// Wrap a stream on the local side.
     pub fn local(cipher: Cipher, stream: A) -> Self {
         Self::new(cipher, stream, ServerType::Local)
     }
 
-    /// Create a new cipher stream for remote server.
+    /// Wrap a stream on the remote side.
     pub fn remote(cipher: Cipher, stream: A) -> Self {
         Self::new(cipher, stream, ServerType::Remote)
     }
@@ -108,7 +108,8 @@ impl<A> CipherStream<A> {
         let seed_size = cipher.seed_len();
         let max_payload = cipher.max_payload_size();
         let cipher = Arc::new(Mutex::new(cipher));
-        CipherStream {
+
+        CryptoStream {
             stream,
             cipher,
             reader: Reader {
@@ -414,7 +415,7 @@ where
     Poll::Ready(Ok(buf.len()))
 }
 
-impl<A> AsyncRead for CipherStream<A>
+impl<A> AsyncRead for CryptoStream<A>
 where
     A: AsyncRead + Unpin,
 {
@@ -444,13 +445,15 @@ where
             me.reader.pos = 0;
             me.reader.cap = 0;
         }
+
         loop {
-            let CipherStream {
+            let CryptoStream {
                 reader,
                 stream,
                 cipher,
                 ..
             } = me;
+
             if reader.pos < reader.cap {
                 let n = std::cmp::min(buf.len(), reader.cap - reader.pos);
                 buf[..n].copy_from_slice(&reader.buf[reader.pos..reader.pos + n]);
@@ -462,6 +465,7 @@ where
                 }
                 return Poll::Ready(Ok(n));
             }
+
             let Reader {
                 buf: read_buf,
                 aead,
@@ -469,6 +473,7 @@ where
                 cap,
                 inited: _,
             } = reader;
+
             let len = match aead {
                 Some(aead) => {
                     ready!(aead.poll_read_aead(cx, &mut *stream, cipher.clone(), read_buf))?
@@ -501,7 +506,7 @@ where
     }
 }
 
-impl<A> AsyncWrite for CipherStream<A>
+impl<A> AsyncWrite for CryptoStream<A>
 where
     A: AsyncWrite + Unpin,
 {
@@ -637,7 +642,7 @@ mod tests {
     #[test]
     fn cipher_write_with_growing_input_under_backpressure() {
         let cipher = Cipher::new(Method::Aes128Gcm, "password").unwrap();
-        let mut writer = CipherStream::local(
+        let mut writer = CryptoStream::local(
             cipher.reset(),
             LimitedWriter {
                 remaining: 1,
@@ -679,7 +684,7 @@ mod tests {
 
             writer.close().await.unwrap();
             assert!(writer.stream.closed);
-            let mut reader = CipherStream::remote(cipher, Cursor::new(writer.stream.wire));
+            let mut reader = CryptoStream::remote(cipher, Cursor::new(writer.stream.wire));
             let mut plaintext = Vec::new();
             reader.read_to_end(&mut plaintext).await.unwrap();
             assert_eq!(plaintext, [input.as_slice(), tail].concat());

@@ -16,7 +16,7 @@ use futures_channel::mpsc::{Receiver, Sender, channel};
 use futures_util::{AsyncRead, AsyncWrite, AsyncWriteExt, Stream, future::join};
 use socket2::SockAddr;
 
-use crate::CipherStream;
+use crate::CryptoStream;
 use crate::cipher::Cipher;
 use crate::config::{self, Transport};
 use crate::listener;
@@ -437,7 +437,7 @@ where
     let is_aead2022 = cipher.is_aead2022();
     let copy_chunk = cipher.max_payload_size();
 
-    let mut socket2 = CipherStream::local(cipher, &mut socket2);
+    let mut socket2 = CryptoStream::local(cipher, &mut socket2);
 
     let mut rawaddr = generate_raw_addr(
         &original_dst_addr.ip().to_string(),
