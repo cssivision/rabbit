@@ -449,6 +449,7 @@ where
         rawaddr.extend_from_slice(&padding);
     }
     socket2.write_all(&rawaddr).await?;
+    socket2.flush().await?;
 
     let (n1, n2) = IdleTimeout::new(
         copy_bidirectional_with_sizes(socket1, &mut socket2, copy_chunk),

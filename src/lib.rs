@@ -75,8 +75,6 @@ struct Writer {
     pos: usize,
     /// Capacity of valid data in the buffer
     cap: usize,
-    /// Flag indicating whether the current write operation has completed reading from input
-    read_done: bool,
     /// Largest payload a single record may carry, cached from the cipher
     max_payload: usize,
     /// AEAD writer for writing encrypted data
@@ -135,7 +133,6 @@ impl<A> CipherStream<A> {
                 inited: false,
                 pos: 0,
                 cap: 0,
-                read_done: false,
                 max_payload,
                 aead: if is_aead {
                     Some(AeadWriter {
@@ -522,16 +519,20 @@ where
         // The first encrypted chunk must carry the seed as a prefix, in the same
         // write: peers read the whole header chunk (seed included) with a
         // single read call. This is known before any state changes, and the
-        // first call always reaches the encrypt step below because `cap` stays
+        // first nonempty call reaches the encrypt step below because `cap` stays
         // 0 until a chunk has been built.
         let first_chunk = !writer.inited;
+        let mut accepted = false;
 
         loop {
             // If our buffer has some data, let's write it out!
             while writer.pos < writer.cap {
-                let i = ready!(
-                    Pin::new(&mut me.stream).poll_write(cx, &writer.buf[writer.pos..writer.cap])
-                )?;
+                let result =
+                    Pin::new(&mut me.stream).poll_write(cx, &writer.buf[writer.pos..writer.cap]);
+                if accepted && result.is_pending() {
+                    return Poll::Ready(Ok(buf.len()));
+                }
+                let i = ready!(result)?;
                 if i == 0 {
                     return Poll::Ready(Err(io::Error::new(
                         io::ErrorKind::WriteZero,
@@ -542,8 +543,7 @@ where
                 }
             }
 
-            if writer.pos == writer.cap && writer.read_done {
-                writer.read_done = false;
+            if accepted || buf.is_empty() {
                 return Poll::Ready(Ok(buf.len()));
             }
 
@@ -552,7 +552,6 @@ where
                 aead,
                 pos,
                 cap,
-                read_done,
                 inited,
                 ..
             } = writer;
@@ -577,15 +576,113 @@ where
             }
             *pos = 0;
             *cap = out.len();
-            *read_done = true;
+            accepted = true;
         }
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        // An empty write drains buffered ciphertext without starting a record.
+        ready!(self.as_mut().poll_write(cx, &[]))?;
         Pin::new(&mut self.stream).poll_flush(cx)
     }
 
     fn poll_close(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        ready!(self.as_mut().poll_flush(cx))?;
         Pin::new(&mut self.stream).poll_close(cx)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::task::Waker;
+
+    use futures_util::io::Cursor;
+    use futures_util::{AsyncReadExt, AsyncWriteExt};
+
+    use super::*;
+    use crate::cipher::Method;
+
+    #[derive(Default)]
+    struct LimitedWriter {
+        remaining: usize,
+        wire: Vec<u8>,
+        closed: bool,
+    }
+
+    impl AsyncWrite for LimitedWriter {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            if self.remaining == 0 {
+                return Poll::Pending;
+            }
+            let n = self.remaining.min(buf.len());
+            self.wire.extend_from_slice(&buf[..n]);
+            self.remaining -= n;
+            Poll::Ready(Ok(n))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_close(mut self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            self.closed = true;
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    #[test]
+    fn cipher_write_with_growing_input_under_backpressure() {
+        let cipher = Cipher::new(Method::Aes128Gcm, "password").unwrap();
+        let mut writer = CipherStream::local(
+            cipher.reset(),
+            LimitedWriter {
+                remaining: 1,
+                ..LimitedWriter::default()
+            },
+        );
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(matches!(
+            Pin::new(&mut writer).poll_write(&mut cx, &[]),
+            Poll::Ready(Ok(0))
+        ));
+        assert!(!writer.writer.inited);
+
+        let input = b"first chunk and the rest of the input";
+        let accepted = match Pin::new(&mut writer).poll_write(&mut cx, &input[..11]) {
+            Poll::Pending => 0,
+            Poll::Ready(result) => result.unwrap(),
+        };
+        assert!(
+            Pin::new(&mut writer)
+                .poll_write(&mut cx, &input[accepted..])
+                .is_pending()
+        );
+        writer.stream.remaining = usize::MAX;
+
+        awak::block_on(async {
+            writer.write_all(&input[accepted..]).await.unwrap();
+
+            let tail = b" buffered tail";
+            writer.stream.remaining = 0;
+            assert!(matches!(
+                Pin::new(&mut writer).poll_write(&mut cx, tail),
+                Poll::Ready(Ok(n)) if n == tail.len()
+            ));
+            assert!(Pin::new(&mut writer).poll_flush(&mut cx).is_pending());
+            assert!(Pin::new(&mut writer).poll_close(&mut cx).is_pending());
+            assert!(!writer.stream.closed);
+            writer.stream.remaining = usize::MAX;
+
+            writer.close().await.unwrap();
+            assert!(writer.stream.closed);
+            let mut reader = CipherStream::remote(cipher, Cursor::new(writer.stream.wire));
+            let mut plaintext = Vec::new();
+            reader.read_to_end(&mut plaintext).await.unwrap();
+            assert_eq!(plaintext, [input.as_slice(), tail].concat());
+        });
     }
 }
