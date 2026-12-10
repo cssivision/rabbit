@@ -1,30 +1,50 @@
 use std::future::pending;
+use std::io;
 
 use rabbit::args::parse_args;
-#[cfg(target_os = "linux")]
-use rabbit::redir;
-use rabbit::{local, server};
+use rabbit::{client::Client, server::Server};
 
-fn main() {
+fn main() -> io::Result<()> {
     env_logger::init();
 
-    let config = parse_args("rabbit").unwrap();
-    log::info!(
-        "config: \n{}",
-        toml::ser::to_string_pretty(&config).unwrap()
-    );
-
     awak::block_on(async {
-        if let Some(c) = config.client {
-            local::Server::new(c).serve();
+        let cfg = parse_args("rabbit")
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid configuration"))?;
+        log::info!("config: \n{}", toml::ser::to_string_pretty(&cfg).unwrap());
+
+        let clients: Vec<Client> = cfg
+            .client
+            .unwrap_or_default()
+            .iter()
+            .map(Client::new)
+            .collect::<io::Result<_>>()?;
+
+        let servers: Vec<Server> = cfg
+            .server
+            .unwrap_or_default()
+            .iter()
+            .map(Server::new)
+            .collect::<io::Result<_>>()?;
+
+        for client in clients {
+            awak::spawn(async move {
+                if let Err(err) = client.listen().await {
+                    log::error!("client fail: {:?}", err);
+                }
+            })
+            .detach();
         }
-        if let Some(c) = config.server {
-            server::Server::new(c).serve();
+
+        for server in servers {
+            awak::spawn(async move {
+                if let Err(err) = server.serve().await {
+                    log::error!("server fail: {:?}", err);
+                }
+            })
+            .detach();
         }
-        #[cfg(target_os = "linux")]
-        if let Some(c) = config.redir {
-            redir::Server::new(c).serve();
-        }
-        pending().await
+
+        let () = pending().await;
+        Ok(())
     })
 }

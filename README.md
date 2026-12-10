@@ -32,13 +32,11 @@ method = "2022-blake3-aes-128-gcm"
 transport = "packet"
 ```
 
-Clients are configured with `[[client]]` (socks5 mode) sections; on Linux a
-`[[redir]]` section adds transparent proxying. `transport` accepts `"stream"`
-(TCP streams and Unix domain sockets), `"packet"` (UDP datagrams) or `"both"`;
-it defaults to `"stream"`.
+Clients are configured with `[[client]]` sections; on servers `transport`
+accepts `"stream"` (TCP streams and Unix domain sockets), `"packet"` (UDP
+datagrams) or `"both"`; it defaults to `"stream"`.
 
-The UDP wire format follows the shadowsocks specification and is **not
-compatible with rabbit versions before the 2022 UDP work**:
+The UDP wire format follows the shadowsocks specification:
 
 * legacy AEAD / stream ciphers: `salt | SOCKS5 address | payload | tag`, a fresh
   salt per datagram in both directions (SIP004).

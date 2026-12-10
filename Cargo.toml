@@ -12,7 +12,6 @@ edition = "2024"
 serde = { version = "1.0", features = ["derive"] }
 toml = "1.0"
 log = "0.4"
-libc = "0.2"
 env_logger = "0.11"
 getopts = "0.2"
 rand = "0.10"
@@ -32,8 +31,6 @@ blake3 = "1.8"
 ctr = "0.10"
 cipher = "0.5"
 futures-util = { version = "0.3", default-features = false, features = ["io"] }
-pin-project-lite = "0.2"
-futures-channel = "0.3"
 aes-gcm = "0.11"
 chacha20poly1305 = "0.11"
 aws-lc-rs = "1.19"
@@ -41,4 +38,11 @@ hkdf = "0.13"
 sha1 = "0.11"
 bytes = "1.0"
 base64 = "0.23"
-lru_time_cache = "0.11"
+
+[[test]]
+name = "tcp"
+path = "tests/tcp/main.rs"
+
+[[test]]
+name = "udp"
+path = "tests/udp/main.rs"

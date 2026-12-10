@@ -47,11 +47,3 @@ local_addr = "temp.sock"
 server_addr = "127.0.0.1:9006"
 password = "password"
 method = "aes-128-cfb"
-
-[[redir]]
-local_addr = "127.0.0.1:6010"
-server_addr = "127.0.0.1:9006"
-password = "password"
-method = "aes-128-cfb"
-transport = "packet"
-redir_addr = "127.0.0.1:8080"
