@@ -1,21 +1,18 @@
-use std::collections::{HashMap, HashSet, VecDeque, hash_map::Entry};
-use std::future::Future;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::future::poll_fn;
 use std::io;
 use std::net::SocketAddr;
-use std::pin::Pin;
 use std::task::{Context, Poll, ready};
 use std::time::{Duration, Instant};
 
 use awak::net::UdpSocket;
 use awak::time::{Interval, interval, timeout};
 use bytes::Bytes;
-use futures_util::stream::{FuturesUnordered, Stream as _};
 
 use super::sip022::Sip022;
 use super::{IDLE_TIMEOUT, MAX_PAYLOAD, PacketWindow, RECV_SIZE, legacy, random_session_id};
 use crate::addr::Address;
 use crate::cipher::Key;
-use crate::config::{self, Addr};
 use crate::net::{bind_udp, open_udp_upstream};
 use crate::resolver::resolve;
 
@@ -23,37 +20,26 @@ const RESOLVE_TIMEOUT: Duration = Duration::from_secs(1);
 const SWEEP_INTERVAL: Duration = Duration::from_secs(3);
 const MAX_SESSIONS: usize = 2048;
 const MAX_SESSION_PENDING: usize = 64;
-const MAX_RESOLVING: usize = 256;
+const MAX_BATCH_PACKETS: usize = 64;
 
-type FlowKey = (SocketAddr, Address, u64);
-type ResolveFuture = Pin<Box<dyn Future<Output = (FlowKey, Bytes, io::Result<SocketAddr>)> + Send>>;
-
-#[derive(Clone)]
-pub(crate) struct Forwarder {
-    local_addr: SocketAddr,
-    key: Key,
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct FlowKey {
+    peer: SocketAddr,
+    target: Address,
+    session_id: u64,
 }
 
-impl Forwarder {
-    pub(crate) fn from_config(cfg: &config::Server) -> io::Result<Self> {
-        let local_addr = match &cfg.local_addr {
-            Addr::Socket(addr) => *addr,
-            Addr::Path(path) => {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    format!("UDP transport cannot bind unix path {path:?}"),
-                ));
-            }
-        };
-        let key = Key::new(cfg.method, &cfg.password)?;
-        Ok(Self { local_addr, key })
-    }
+struct UpstreamReply<'a> {
+    peer: SocketAddr,
+    session_id: u64,
+    source: SocketAddr,
+    payload: &'a [u8],
+}
 
-    pub(crate) async fn serve(self) -> io::Result<()> {
-        let socket = bind_udp(self.local_addr)?;
-        log::info!("listening udp on {}", self.local_addr);
-        Relay::new(socket, self.key)?.await
-    }
+pub(crate) async fn serve(local_addr: SocketAddr, key: Key) -> io::Result<()> {
+    let socket = bind_udp(local_addr)?;
+    log::info!("listening udp on {local_addr}");
+    Relay::new(socket, key)?.run().await
 }
 
 struct Sip022State {
@@ -78,80 +64,103 @@ impl Sip022State {
     }
 }
 
-struct PacketCodec {
-    key: Key,
-    sip022: Option<Sip022>,
+enum Protocol {
+    Legacy(Key),
+    Sip022 {
+        codec: Sip022,
+        sessions: HashMap<u64, Sip022State>,
+    },
 }
 
-impl PacketCodec {
+impl Protocol {
     fn new(key: Key) -> io::Result<Self> {
-        let sip022 = Sip022::from_key(&key)?;
-        Ok(Self { key, sip022 })
+        match Sip022::from_key(&key)? {
+            Some(codec) => Ok(Self::Sip022 {
+                codec,
+                sessions: HashMap::new(),
+            }),
+            None => Ok(Self::Legacy(key)),
+        }
     }
 
-    fn open_request(
-        &mut self,
-        packet: &[u8],
-        sip_sessions: &mut HashMap<u64, Sip022State>,
-        now: Instant,
-    ) -> io::Result<(Address, u64, Bytes)> {
-        if let Some(sip) = &mut self.sip022 {
-            let req = sip.open_client(packet)?;
-            if sip_sessions.len() >= MAX_SESSIONS
-                && !sip_sessions.contains_key(&req.client_session_id)
-                && let Some(&oldest_id) = sip_sessions
-                    .iter()
-                    .min_by_key(|(_, state)| state.last_active)
-                    .map(|(id, _)| id)
-            {
-                sip_sessions.remove(&oldest_id);
+    fn open_request(&mut self, packet: &[u8], now: Instant) -> io::Result<(Address, u64, Bytes)> {
+        match self {
+            Self::Legacy(key) => {
+                let (target, payload) = legacy::open(key, packet)?;
+                Ok((target, 0, payload))
             }
-
-            let state = sip_sessions
-                .entry(req.client_session_id)
-                .or_insert_with(|| Sip022State::new(now));
-            state.last_active = now;
-            if !state.window.validate(req.packet_id) {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!(
-                        "replayed 2022 udp packet: session {:x}, packet id {}",
-                        req.client_session_id, req.packet_id
-                    ),
-                ));
+            Self::Sip022 { codec, sessions } => {
+                let req = codec.open_client(packet)?;
+                let accepted = match sessions.get_mut(&req.client_session_id) {
+                    Some(state) => {
+                        let ok = state.window.validate(req.packet_id);
+                        if ok {
+                            state.last_active = now;
+                        }
+                        ok
+                    }
+                    None => {
+                        let mut state = Sip022State::new(now);
+                        let ok = state.window.validate(req.packet_id);
+                        if ok {
+                            if sessions.len() >= MAX_SESSIONS
+                                && let Some(&oldest_id) = sessions
+                                    .iter()
+                                    .min_by_key(|(_, s)| s.last_active)
+                                    .map(|(id, _)| id)
+                            {
+                                sessions.remove(&oldest_id);
+                            }
+                            sessions.insert(req.client_session_id, state);
+                        }
+                        ok
+                    }
+                };
+                if !accepted {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!(
+                            "replayed 2022 udp packet: session {:x}, packet id {}",
+                            req.client_session_id, req.packet_id
+                        ),
+                    ));
+                }
+                Ok((req.target, req.client_session_id, req.payload))
             }
-            Ok((req.target, req.client_session_id, req.payload))
-        } else {
-            let (target, payload) = legacy::open(&self.key, packet)?;
-            Ok((target, 0, payload))
         }
     }
 
     fn seal_reply(
         &mut self,
         client_session_id: u64,
-        target_addr: SocketAddr,
+        source: SocketAddr,
         payload: &[u8],
-        sip_sessions: &mut HashMap<u64, Sip022State>,
         now: Instant,
     ) -> io::Result<Bytes> {
-        let source = Address::Socket(target_addr);
-        if let Some(sip) = &mut self.sip022 {
-            let state = sip_sessions
-                .entry(client_session_id)
-                .or_insert_with(|| Sip022State::new(now));
-            state.last_active = now;
-            let packet_id = state.next_packet_id;
-            state.next_packet_id = packet_id.wrapping_add(1);
-            sip.seal_server(
-                state.server_session_id,
-                packet_id,
-                client_session_id,
-                &source,
-                payload,
-            )
-        } else {
-            legacy::seal(&self.key, &source, payload)
+        let source = Address::Socket(source);
+        match self {
+            Self::Legacy(key) => legacy::seal(key, &source, payload),
+            Self::Sip022 { codec, sessions } => {
+                let state = sessions
+                    .entry(client_session_id)
+                    .or_insert_with(|| Sip022State::new(now));
+                state.last_active = now;
+                let packet_id = state.next_packet_id;
+                state.next_packet_id = packet_id.wrapping_add(1);
+                codec.seal_server(
+                    state.server_session_id,
+                    packet_id,
+                    client_session_id,
+                    &source,
+                    payload,
+                )
+            }
+        }
+    }
+
+    fn sweep_idle(&mut self, now: Instant, idle: Duration) {
+        if let Self::Sip022 { sessions, .. } = self {
+            sessions.retain(|_, state| state.active(now, idle));
         }
     }
 }
@@ -174,10 +183,10 @@ impl Session {
         now.saturating_duration_since(self.last_active) < idle
     }
 
-    fn poll_recv<'a>(&self, buf: &'a mut [u8], cx: &mut Context<'_>) -> Poll<io::Result<&'a [u8]>> {
+    fn poll_recv(&self, buf: &mut [u8], cx: &mut Context<'_>) -> Poll<io::Result<usize>> {
         loop {
             match ready!(self.socket.poll_recv(cx, buf)) {
-                Ok(n) if n <= MAX_PAYLOAD => return Poll::Ready(Ok(&buf[..n])),
+                Ok(n) if n <= MAX_PAYLOAD => return Poll::Ready(Ok(n)),
                 Ok(_) => continue,
                 Err(e) if e.kind() == io::ErrorKind::ConnectionRefused => {
                     log::debug!("UDP upstream recv: {e}");
@@ -232,7 +241,6 @@ struct SessionTable {
     stalled: HashSet<u64>,
     order: VecDeque<u64>,
     next_id: u64,
-    sip022: HashMap<u64, Sip022State>,
     buf: Vec<u8>,
 }
 
@@ -244,7 +252,6 @@ impl SessionTable {
             stalled: HashSet::new(),
             order: VecDeque::new(),
             next_id: 0,
-            sip022: HashMap::new(),
             buf: vec![0; RECV_SIZE],
         }
     }
@@ -261,7 +268,7 @@ impl SessionTable {
         self.order.retain(|&queued| queued != id);
     }
 
-    fn send_existing(&mut self, id: u64, payload: Bytes, now: Instant, cx: &mut Context<'_>) {
+    fn dispatch(&mut self, id: u64, payload: Bytes, now: Instant, cx: &mut Context<'_>) {
         let Some(session) = self.sessions.get_mut(&id) else {
             return;
         };
@@ -289,7 +296,7 @@ impl SessionTable {
         cx: &mut Context<'_>,
     ) {
         if let Some(id) = self.route(&key) {
-            self.send_existing(id, payload, now, cx);
+            self.dispatch(id, payload, now, cx);
             return;
         }
 
@@ -315,27 +322,17 @@ impl SessionTable {
         self.next_id = id.wrapping_add(1);
         self.routes.insert(key.clone(), id);
         self.order.push_back(id);
-        let session = match self.sessions.entry(id) {
-            Entry::Vacant(entry) => entry.insert(Session {
+        self.sessions.insert(
+            id,
+            Session {
                 key,
                 target_addr,
                 socket,
                 pending: VecDeque::new(),
                 last_active: now,
-            }),
-            Entry::Occupied(_) => unreachable!("fresh session id"),
-        };
-
-        match session.send(payload, cx) {
-            Poll::Ready(Ok(())) => {}
-            Poll::Pending => {
-                self.stalled.insert(id);
-            }
-            Poll::Ready(Err(e)) => {
-                log::debug!("UDP upstream send: {e}");
-                self.remove(id);
-            }
-        }
+            },
+        );
+        self.dispatch(id, payload, now, cx);
     }
 
     fn poll_flush(&mut self, cx: &mut Context<'_>) {
@@ -361,12 +358,7 @@ impl SessionTable {
         }
     }
 
-    fn poll_replies(
-        &mut self,
-        codec: &mut PacketCodec,
-        cx: &mut Context<'_>,
-    ) -> io::Result<Option<(SocketAddr, Bytes)>> {
-        let now = Instant::now();
+    fn poll_reply(&mut self, now: Instant, cx: &mut Context<'_>) -> Option<UpstreamReply<'_>> {
         let mut idle = 0;
 
         while idle < self.order.len() {
@@ -378,20 +370,18 @@ impl SessionTable {
             };
 
             match session.poll_recv(&mut self.buf, cx) {
-                Poll::Ready(Ok(payload)) => {
-                    let peer = session.key.0;
-                    let client_session_id = session.key.2;
-                    let target_addr = session.target_addr;
+                Poll::Ready(Ok(n)) => {
+                    let peer = session.key.peer;
+                    let session_id = session.key.session_id;
+                    let source = session.target_addr;
                     session.touch(now);
-                    let sealed = codec.seal_reply(
-                        client_session_id,
-                        target_addr,
-                        payload,
-                        &mut self.sip022,
-                        now,
-                    )?;
                     self.order.push_back(id);
-                    return Ok(Some((peer, sealed)));
+                    return Some(UpstreamReply {
+                        peer,
+                        session_id,
+                        source,
+                        payload: &self.buf[..n],
+                    });
                 }
                 Poll::Pending => {
                     self.order.push_back(id);
@@ -404,11 +394,10 @@ impl SessionTable {
             }
         }
 
-        Ok(None)
+        None
     }
 
-    fn sweep_idle(&mut self, idle: Duration) {
-        let now = Instant::now();
+    fn sweep_idle(&mut self, now: Instant, idle: Duration) {
         let routes = &mut self.routes;
         let stalled = &mut self.stalled;
         self.sessions.retain(|&id, session| {
@@ -420,16 +409,14 @@ impl SessionTable {
             keep
         });
         self.order.retain(|id| self.sessions.contains_key(id));
-        self.sip022.retain(|_, state| state.active(now, idle));
     }
 }
 
-/// Single-task bidirectional UDP relay owning listener socket, packet codec, and session table.
+/// Single-task bidirectional UDP relay owning listener socket, protocol handler, and session table.
 struct Relay {
     socket: UdpSocket,
-    codec: PacketCodec,
+    protocol: Protocol,
     sessions: SessionTable,
-    resolving: FuturesUnordered<ResolveFuture>,
     buf: Vec<u8>,
     pending_reply: Option<(SocketAddr, Bytes)>,
     ticks: Interval,
@@ -439,9 +426,8 @@ impl Relay {
     fn new(socket: UdpSocket, key: Key) -> io::Result<Self> {
         Ok(Self {
             socket,
-            codec: PacketCodec::new(key)?,
+            protocol: Protocol::new(key)?,
             sessions: SessionTable::new(),
-            resolving: FuturesUnordered::new(),
             buf: vec![0; RECV_SIZE],
             pending_reply: None,
             ticks: interval(SWEEP_INTERVAL),
@@ -471,97 +457,123 @@ impl Relay {
         }
         Poll::Ready(())
     }
-}
 
-impl Future for Relay {
-    type Output = io::Result<()>;
-
-    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let this = self.get_mut();
-
-        // Retry any sessions whose upstream UDP socket previously stalled on send.
-        this.sessions.poll_flush(cx);
-
-        // Client UDP -> Upstream: decode inbound datagrams and dispatch without blocking.
+    async fn run(mut self) -> io::Result<()> {
+        let mut resolved = None;
         loop {
-            match this.socket.poll_recv_from(cx, &mut this.buf) {
-                Poll::Ready(Ok((n, peer))) => {
-                    let now = Instant::now();
-                    let (target, client_session_id, payload) = match this.codec.open_request(
-                        &this.buf[..n],
-                        &mut this.sessions.sip022,
-                        now,
-                    ) {
-                        Ok(decoded) => decoded,
-                        Err(e) => {
-                            log::debug!("UDP packet from {peer} dropped: {e}");
-                            continue;
-                        }
-                    };
+            let (key, payload) = poll_fn(|cx| self.poll_step(&mut resolved, cx)).await;
+            if let Address::Domain(ref host, port) = key.target {
+                match timeout(RESOLVE_TIMEOUT, resolve(host)).await {
+                    Ok(Ok(ip)) => {
+                        resolved = Some((key, SocketAddr::new(ip, port), payload));
+                    }
+                    Ok(Err(e)) => log::debug!("UDP resolve {} failed: {e}", key.target),
+                    Err(_) => log::debug!("UDP resolve {} timeout", key.target),
+                }
+            }
+        }
+    }
 
-                    let key: FlowKey = (peer, target, client_session_id);
-                    if let Some(id) = this.sessions.route(&key) {
-                        this.sessions.send_existing(id, payload, now, cx);
+    fn poll_step(
+        &mut self,
+        resolved: &mut Option<(FlowKey, SocketAddr, Bytes)>,
+        cx: &mut Context<'_>,
+    ) -> Poll<(FlowKey, Bytes)> {
+        if let Some((key, target_addr, payload)) = resolved.take() {
+            self.sessions
+                .send(key, target_addr, payload, Instant::now(), cx);
+        }
+
+        self.sessions.poll_flush(cx);
+        let (need_resolve, recv_exhausted) = self.poll_inbound(cx);
+        let reply_exhausted = self.poll_outbound(cx);
+        self.poll_sweep(cx);
+
+        if let Some(req) = need_resolve {
+            return Poll::Ready(req);
+        }
+        if recv_exhausted || reply_exhausted {
+            cx.waker().wake_by_ref();
+        }
+        Poll::Pending
+    }
+
+    fn poll_inbound(&mut self, cx: &mut Context<'_>) -> (Option<(FlowKey, Bytes)>, bool) {
+        let mut budget = MAX_BATCH_PACKETS;
+        while budget > 0 {
+            match self.socket.poll_recv_from(cx, &mut self.buf) {
+                Poll::Ready(Ok((n, peer))) => {
+                    budget -= 1;
+                    let now = Instant::now();
+                    let (target, session_id, payload) =
+                        match self.protocol.open_request(&self.buf[..n], now) {
+                            Ok(decoded) => decoded,
+                            Err(e) => {
+                                log::debug!("UDP packet from {peer} dropped: {e}");
+                                continue;
+                            }
+                        };
+
+                    let key = FlowKey {
+                        peer,
+                        target,
+                        session_id,
+                    };
+                    if let Some(id) = self.sessions.route(&key) {
+                        self.sessions.dispatch(id, payload, now, cx);
                         continue;
                     }
 
-                    match &key.1 {
+                    match key.target {
                         Address::Socket(target_addr) => {
-                            let addr = *target_addr;
-                            this.sessions.send(key, addr, payload, now, cx);
+                            self.sessions.send(key, target_addr, payload, now, cx);
                         }
-                        Address::Domain(host, port) => {
-                            if this.resolving.len() < MAX_RESOLVING {
-                                let host = host.clone();
-                                let port = *port;
-                                this.resolving.push(Box::pin(async move {
-                                    let res = timeout(RESOLVE_TIMEOUT, resolve(&host))
-                                        .await
-                                        .map_err(io::Error::from)
-                                        .and_then(|inner| inner)
-                                        .map(|ip| SocketAddr::new(ip, port));
-                                    (key, payload, res)
-                                }));
-                            }
-                        }
+                        Address::Domain(_, _) => return (Some((key, payload)), false),
                     }
                 }
-                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                Poll::Ready(Err(e)) => {
+                    budget -= 1;
+                    log::debug!("UDP server recv: {e}");
+                }
                 Poll::Pending => break,
             }
         }
+        (None, budget == 0)
+    }
 
-        // Complete any ready domain resolutions and dispatch their initial datagram.
-        while !this.resolving.is_empty() {
-            match Pin::new(&mut this.resolving).poll_next(cx) {
-                Poll::Ready(Some((key, payload, Ok(target_addr)))) => {
-                    this.sessions
-                        .send(key, target_addr, payload, Instant::now(), cx);
-                }
-                Poll::Ready(Some((key, _, Err(e)))) => {
-                    log::debug!("UDP resolve {} failed: {e}", key.1);
-                }
-                Poll::Ready(None) | Poll::Pending => break,
-            }
-        }
-
-        // Upstream -> Client UDP: round-robin ready replies across active sessions.
-        while this.poll_flush(cx).is_ready() {
-            match this.sessions.poll_replies(&mut this.codec, cx)? {
-                Some((peer, packet)) => {
-                    if this.send(peer, packet, cx).is_pending() {
-                        break;
+    fn poll_outbound(&mut self, cx: &mut Context<'_>) -> bool {
+        let now = Instant::now();
+        let mut budget = MAX_BATCH_PACKETS;
+        while budget > 0 && self.poll_flush(cx).is_ready() {
+            let Some(reply) = self.sessions.poll_reply(now, cx) else {
+                break;
+            };
+            budget -= 1;
+            let peer = reply.peer;
+            let sealed =
+                match self
+                    .protocol
+                    .seal_reply(reply.session_id, reply.source, reply.payload, now)
+                {
+                    Ok(packet) => packet,
+                    Err(e) => {
+                        log::debug!("UDP server seal reply to {peer}: {e}");
+                        continue;
                     }
-                }
-                None => break,
+                };
+            if self.send(peer, sealed, cx).is_pending() {
+                break;
             }
         }
+        budget == 0
+    }
 
-        while this.ticks.poll_tick(cx).is_ready() {
-            this.sessions.sweep_idle(IDLE_TIMEOUT);
+    fn poll_sweep(&mut self, cx: &mut Context<'_>) {
+        while self.ticks.poll_tick(cx).is_ready() {
+            let now = Instant::now();
+            self.sessions.sweep_idle(now, IDLE_TIMEOUT);
+            self.protocol.sweep_idle(now, IDLE_TIMEOUT);
         }
-
-        Poll::Pending
     }
 }
 
@@ -574,11 +586,11 @@ mod tests {
     use crate::cipher::Method;
 
     fn flow_key(port: u16) -> FlowKey {
-        (
-            SocketAddr::from((Ipv4Addr::LOCALHOST, 10_000 + port)),
-            Address::Socket(SocketAddr::from((Ipv4Addr::LOCALHOST, 5353))),
-            port as u64 + 1,
-        )
+        FlowKey {
+            peer: SocketAddr::from((Ipv4Addr::LOCALHOST, 10_000 + port)),
+            target: Address::Socket(SocketAddr::from((Ipv4Addr::LOCALHOST, 5353))),
+            session_id: port as u64 + 1,
+        }
     }
 
     #[test]
@@ -588,7 +600,8 @@ mod tests {
         let mut cx = Context::from_waker(Waker::noop());
         let stale_key = flow_key(1);
         let active_key = flow_key(2);
-        let old = Instant::now() - Duration::from_secs(10);
+        let now = Instant::now();
+        let old = now - Duration::from_secs(10);
 
         table.send(
             stale_key.clone(),
@@ -606,13 +619,9 @@ mod tests {
         );
 
         let active_id = table.route(&active_key).unwrap();
-        table
-            .sessions
-            .get_mut(&active_id)
-            .unwrap()
-            .touch(Instant::now());
+        table.sessions.get_mut(&active_id).unwrap().touch(now);
 
-        table.sweep_idle(Duration::from_secs(5));
+        table.sweep_idle(now, Duration::from_secs(5));
 
         assert!(table.route(&stale_key).is_none());
         assert_eq!(table.route(&active_key), Some(active_id));
@@ -620,10 +629,9 @@ mod tests {
     }
 
     #[test]
-    fn sip022_replay_window_survives_sweep_of_stale_sessions() {
+    fn sip022_replay_window_survives_sweep_and_replays_do_not_refresh_idle_timer() {
         let key = Key::new(Method::Blake3Aes128Gcm, "cCOgj5XnbkAoGKhaT/qBqA==").unwrap();
-        let mut codec = PacketCodec::new(key).unwrap();
-        let mut sip_sessions = HashMap::new();
+        let mut protocol = Protocol::new(key).unwrap();
         let mut client_codec = Sip022::new(
             Method::Blake3Aes128Gcm,
             &[
@@ -635,16 +643,61 @@ mod tests {
 
         let target = Address::from_host_port("127.0.0.1", 8080).unwrap();
         let pkt = client_codec.seal_client(42, 1, &target, b"ping").unwrap();
-        let now = Instant::now();
+        let t0 = Instant::now() - Duration::from_secs(10);
+        let t1 = Instant::now();
 
-        assert!(codec.open_request(&pkt, &mut sip_sessions, now).is_ok());
-        assert!(codec.open_request(&pkt, &mut sip_sessions, now).is_err());
+        assert!(protocol.open_request(&pkt, t0).is_ok());
+        // Replaying at a later timestamp must fail without refreshing `last_active`.
+        assert!(protocol.open_request(&pkt, t1).is_err());
 
-        // Insert an expired session and sweep; fresh session 42 must remain protected.
-        sip_sessions.insert(99, Sip022State::new(now - Duration::from_secs(600)));
-        sip_sessions.retain(|_, s| s.active(now, Duration::from_secs(300)));
+        // Insert an expired session and sweep with a 20s idle window: 42 stays, 99 is evicted.
+        if let Protocol::Sip022 { sessions, .. } = &mut protocol {
+            assert_eq!(sessions[&42].last_active, t0);
+            sessions.insert(99, Sip022State::new(t1 - Duration::from_secs(600)));
+        }
+        protocol.sweep_idle(t1, Duration::from_secs(20));
+        if let Protocol::Sip022 { sessions, .. } = &protocol {
+            assert!(!sessions.contains_key(&99));
+        }
+        assert!(protocol.open_request(&pkt, t1).is_err());
 
-        assert!(!sip_sessions.contains_key(&99));
-        assert!(codec.open_request(&pkt, &mut sip_sessions, now).is_err());
+        // Sweeping with a 5s idle window evicts session 42 because the replay did not keep it alive.
+        protocol.sweep_idle(t1, Duration::from_secs(5));
+        if let Protocol::Sip022 { sessions, .. } = &protocol {
+            assert!(!sessions.contains_key(&42));
+        }
+    }
+
+    #[test]
+    fn domain_burst_uses_single_session_and_preserves_fifo_order() {
+        awak::block_on(async {
+            let server_sock = UdpSocket::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))).unwrap();
+            let server_addr = server_sock.local_addr().unwrap();
+            let upstream = UdpSocket::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))).unwrap();
+            let upstream_port = upstream.local_addr().unwrap().port();
+            let client = UdpSocket::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))).unwrap();
+
+            let key = Key::new(Method::Aes128Gcm, "password").unwrap();
+            let relay = Relay::new(server_sock, key.clone()).unwrap();
+            let relay_task = awak::spawn(relay.run());
+
+            let target = Address::Domain("127.0.0.1".to_owned(), upstream_port);
+            for msg in [b"pkt-1".as_slice(), b"pkt-2", b"pkt-3"] {
+                let wire = legacy::seal(&key, &target, msg).unwrap();
+                client.send_to(&wire, server_addr).await.unwrap();
+            }
+
+            let mut buf = [0u8; 32];
+            let mut src = None;
+            for expected in [b"pkt-1".as_slice(), b"pkt-2", b"pkt-3"] {
+                let (n, peer) = upstream.recv_from(&mut buf).await.unwrap();
+                assert_eq!(&buf[..n], expected);
+                match src {
+                    None => src = Some(peer),
+                    Some(prev) => assert_eq!(peer, prev),
+                }
+            }
+            drop(relay_task);
+        });
     }
 }

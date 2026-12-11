@@ -1,39 +1,50 @@
 use std::io;
+use std::net::SocketAddr;
 
 use futures_util::future::try_join;
 
-use crate::config::{self, Transport};
+use crate::cipher::Key;
+use crate::config::{self, Addr, Transport};
 use crate::{tcp, udp};
 
+enum Mode {
+    Stream(Addr),
+    Packet(SocketAddr),
+    Both(SocketAddr),
+}
+
 pub struct Server {
-    tcp: Option<tcp::Forwarder>,
-    udp: Option<udp::Forwarder>,
+    mode: Mode,
+    key: Key,
 }
 
 impl Server {
     pub fn new(cfg: &config::Server) -> io::Result<Self> {
-        let (tcp, udp) = match cfg.transport {
-            Transport::Stream => (Some(tcp::Forwarder::from_config(cfg)?), None),
-            Transport::Packet => (None, Some(udp::Forwarder::from_config(cfg)?)),
-            Transport::Both => (
-                Some(tcp::Forwarder::from_config(cfg)?),
-                Some(udp::Forwarder::from_config(cfg)?),
-            ),
+        let key = Key::new(cfg.method, &cfg.password)?;
+        let mode = match (cfg.transport, &cfg.local_addr) {
+            (Transport::Stream, addr) => Mode::Stream(addr.clone()),
+            (Transport::Packet, Addr::Socket(addr)) => Mode::Packet(*addr),
+            (Transport::Both, Addr::Socket(addr)) => Mode::Both(*addr),
+            (Transport::Packet | Transport::Both, Addr::Path(path)) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("UDP transport cannot bind unix path {path:?}"),
+                ));
+            }
         };
-        Ok(Self { tcp, udp })
+        Ok(Self { mode, key })
     }
 
     pub async fn serve(self) -> io::Result<()> {
-        match (self.tcp, self.udp) {
-            (Some(tcp), Some(udp)) => {
-                let tcp_task = awak::spawn(tcp.serve());
-                let udp_task = awak::spawn(udp.serve());
+        match self.mode {
+            Mode::Stream(addr) => tcp::serve(addr, self.key).await,
+            Mode::Packet(addr) => udp::serve(addr, self.key).await,
+            Mode::Both(addr) => {
+                let tcp_task = awak::spawn(tcp::serve(Addr::Socket(addr), self.key.clone()));
+                let udp_task = awak::spawn(udp::serve(addr, self.key));
                 try_join(tcp_task, udp_task).await?;
                 Ok(())
             }
-            (Some(tcp), None) => tcp.serve().await,
-            (None, Some(udp)) => udp.serve().await,
-            (None, None) => Ok(()),
         }
     }
 }

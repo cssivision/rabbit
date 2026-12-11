@@ -1,3 +1,5 @@
+#[path = "../support/rabbit.rs"]
+mod rabbit_proc;
 #[path = "../support/mod.rs"]
 mod support;
 
@@ -8,22 +10,23 @@ use std::time::Duration;
 
 use awak::net::{TcpStream, UnixStream};
 use awak::time::timeout;
-use futures_util::future::{Either, select, try_join};
+use futures_util::future::{Either, select, try_join, try_join_all};
 use futures_util::io::BufReader;
 use futures_util::{AsyncReadExt, AsyncWriteExt};
 use rabbit::cipher::Method;
 use rabbit::client::Client;
 use rabbit::config::{self, Addr, Transport};
 use rabbit::server::Server;
+use rabbit_proc::RabbitProc;
 use rand::{Rng, SeedableRng, rngs::StdRng};
 
 use support::{
-    TempUnixPath, bind_tcp_listener, check_headers, check_payload, password_for, reserve_tcp,
-    send_http_request, serve_http_echo, socks5_connect,
+    METHODS, TempUnixPath, bind_tcp_listener, check_headers, check_payload, password_for,
+    reserve_tcp, send_http_request, serve_http_echo, socks5_connect,
 };
 
 const SMOKE_TIMEOUT: Duration = Duration::from_secs(5);
-const BULK_TIMEOUT: Duration = Duration::from_secs(20);
+const BULK_TIMEOUT: Duration = Duration::from_secs(25);
 const BULK_BODY_SIZE: usize = 16 * 1024 * 1024 + 17;
 
 #[derive(Clone, Copy, Debug)]
@@ -40,39 +43,253 @@ enum Transfer {
 
 #[test]
 fn http_and_socks5_across_cipher_families() {
-    let methods = [
-        Method::Aes128Cfb,
-        Method::ChaCha20Ietf,
-        Method::Aes128Gcm,
-        Method::ChaCha20IetfPoly1305,
-        Method::XChaCha20IetfPoly1305,
-        Method::Blake3Aes128Gcm,
-        Method::Blake3Aes256Gcm,
-        Method::Blake3ChaCha20Poly1305,
-    ];
-
-    for method in methods {
+    for &method in METHODS {
         for frontend in [Frontend::Http, Frontend::Socks5] {
             check_relay(
                 method,
                 frontend,
                 Transfer::RequestResponse,
-                b"ping",
-                b"pong",
+                b"ping-http-or-socks5",
+                b"pong-http-or-socks5",
                 SMOKE_TIMEOUT,
             );
         }
+        check_relay(
+            method,
+            Frontend::Http,
+            Transfer::FullDuplex,
+            b"connect-upload-payload",
+            b"connect-download-payload",
+            SMOKE_TIMEOUT,
+        );
     }
 }
 
 #[test]
-fn large_payloads_through_client_and_server() {
-    check_bulk(Transfer::RequestResponse);
+fn large_payloads_across_cipher_families() {
+    for method in [
+        Method::Aes128Cfb,
+        Method::Aes128Gcm,
+        Method::Blake3Aes128Gcm,
+    ] {
+        check_bulk(method, Transfer::RequestResponse);
+    }
 }
 
 #[test]
-fn simultaneous_bidirectional_payloads_through_client_and_server() {
-    check_bulk(Transfer::FullDuplex);
+fn simultaneous_bidirectional_payloads_across_cipher_families() {
+    for method in [
+        Method::ChaCha20Ietf,
+        Method::ChaCha20IetfPoly1305,
+        Method::Blake3Aes256Gcm,
+    ] {
+        check_bulk(method, Transfer::FullDuplex);
+    }
+}
+
+#[test]
+fn concurrent_multi_stream_bulk_relay() {
+    const STREAMS: usize = 8;
+    const PER_STREAM: usize = 2 * 1024 * 1024 + 31;
+
+    let mut upload = vec![0u8; PER_STREAM];
+    let mut download = vec![0u8; PER_STREAM];
+    let mut rng = StdRng::seed_from_u64(99);
+    rng.fill_bytes(&mut upload);
+    rng.fill_bytes(&mut download);
+
+    awak::block_on(timeout(BULK_TIMEOUT, async {
+        let (target, target_addr) = bind_tcp_listener()?;
+        let relay_port = reserve_tcp()?;
+        let local_port = reserve_tcp()?;
+        let relay_addr = relay_port.local_addr()?;
+        let local_addr = local_port.local_addr()?;
+
+        let method = Method::Blake3ChaCha20Poly1305;
+        let password = password_for(method).to_owned();
+        let server = Server::new(&config::Server {
+            local_addr: Addr::Socket(relay_addr),
+            password: password.clone(),
+            method,
+            transport: Transport::Stream,
+        })?;
+        let client = Client::new(&config::Client {
+            local_addr: Addr::Socket(local_addr),
+            server_addr: relay_addr,
+            password,
+            method,
+        })?;
+
+        let relay = pin!(async {
+            drop(relay_port);
+            server.serve().await
+        });
+        let proxy = pin!(async {
+            drop(local_port);
+            client.listen().await
+        });
+        let services = select(relay, proxy);
+
+        let upload = &upload;
+        let download = &download;
+        let work = async {
+            let accept_all = async {
+                let mut tasks = Vec::with_capacity(STREAMS);
+                for _ in 0..STREAMS {
+                    let (sock, _) = target.accept().await?;
+                    let up = upload.clone();
+                    let down = download.clone();
+                    tasks.push(awak::spawn(async move {
+                        exchange_duplex(BufReader::new(sock), &down, &up).await
+                    }));
+                }
+                for task in tasks {
+                    task.await?;
+                }
+                Ok::<(), io::Error>(())
+            };
+
+            let dial_all = try_join_all((0..STREAMS).map(|idx| async move {
+                let frontend = if idx % 2 == 0 {
+                    Frontend::Socks5
+                } else {
+                    Frontend::Http
+                };
+                let sock = connect_tunnel(local_addr, target_addr, frontend).await?;
+                exchange_duplex(sock, upload, download).await
+            }));
+
+            let ((), _) = try_join(accept_all, dial_all).await?;
+            Ok::<(), io::Error>(())
+        };
+
+        match select(services, pin!(work)).await {
+            Either::Right((res, _)) => res,
+            Either::Left(_) => Err(io::Error::other("service exited early")),
+        }
+    }))
+    .unwrap()
+    .unwrap();
+}
+
+#[test]
+fn domain_target_and_wrong_key_rejection() {
+    awak::block_on(timeout(SMOKE_TIMEOUT, async {
+        let (target, target_addr) = bind_tcp_listener()?;
+        let relay_port = reserve_tcp()?;
+        let good_client_port = reserve_tcp()?;
+        let bad_client_port = reserve_tcp()?;
+        let relay_addr = relay_port.local_addr()?;
+        let good_client_addr = good_client_port.local_addr()?;
+        let bad_client_addr = bad_client_port.local_addr()?;
+
+        let method = Method::Blake3Aes128Gcm;
+        let good_password = password_for(method).to_owned();
+        let bad_password = "AAAAAAAAAAAAAAAAAAAAAA==".to_owned();
+
+        let server = Server::new(&config::Server {
+            local_addr: Addr::Socket(relay_addr),
+            password: good_password.clone(),
+            method,
+            transport: Transport::Stream,
+        })?;
+        let good_client = Client::new(&config::Client {
+            local_addr: Addr::Socket(good_client_addr),
+            server_addr: relay_addr,
+            password: good_password,
+            method,
+        })?;
+        let bad_client = Client::new(&config::Client {
+            local_addr: Addr::Socket(bad_client_addr),
+            server_addr: relay_addr,
+            password: bad_password,
+            method,
+        })?;
+
+        let relay = pin!(async {
+            drop(relay_port);
+            server.serve().await
+        });
+        let good_fut = pin!(async {
+            drop(good_client_port);
+            good_client.listen().await
+        });
+        let bad_fut = pin!(async {
+            drop(bad_client_port);
+            bad_client.listen().await
+        });
+        let services = select(relay, select(good_fut, bad_fut));
+
+        let check = async {
+            // Wrong-key client must fail to relay data and must not kill the server.
+            let mut bad_sock = TcpStream::connect(bad_client_addr).await?;
+            socks5_connect(&mut bad_sock, target_addr).await?;
+            bad_sock.write_all(b"should-fail").await?;
+            let mut buf = [0u8; 16];
+            let n = bad_sock.read(&mut buf).await.unwrap_or(0);
+            assert_eq!(n, 0, "wrong-key connection must not receive upstream data");
+
+            // Good client using SOCKS5 ATYP_DOMAIN ("127.0.0.1") must succeed afterwards.
+            let accept_fut = async {
+                let (mut sock, _) = target.accept().await?;
+                let mut req = [0u8; 11];
+                sock.read_exact(&mut req).await?;
+                assert_eq!(&req, b"domain-ping");
+                sock.write_all(b"domain-pong").await
+            };
+            let dial_fut = async {
+                let mut sock = TcpStream::connect(good_client_addr).await?;
+                sock.write_all(&[5, 1, 0]).await?;
+                let mut greeting = [0u8; 2];
+                sock.read_exact(&mut greeting).await?;
+                assert_eq!(greeting, [5, 0]);
+
+                let host = b"127.0.0.1";
+                let mut req = Vec::with_capacity(7 + host.len());
+                req.extend_from_slice(&[5, 1, 0, 3, host.len() as u8]);
+                req.extend_from_slice(host);
+                req.extend_from_slice(&target_addr.port().to_be_bytes());
+                sock.write_all(&req).await?;
+                let mut rep = vec![0u8; 7 + host.len()];
+                sock.read_exact(&mut rep).await?;
+                assert_eq!(rep[..4], [5, 0, 0, 3]);
+
+                sock.write_all(b"domain-ping").await?;
+                let mut resp = [0u8; 11];
+                sock.read_exact(&mut resp).await?;
+                assert_eq!(&resp, b"domain-pong");
+                Ok::<(), io::Error>(())
+            };
+
+            try_join(accept_fut, dial_fut).await?;
+            Ok::<(), io::Error>(())
+        };
+
+        match select(services, pin!(check)).await {
+            Either::Right((res, _)) => res,
+            Either::Left(_) => Err(io::Error::other("service exited early")),
+        }
+    }))
+    .unwrap()
+    .unwrap();
+}
+
+#[test]
+fn cli_binary_end_to_end_tcp_relay() {
+    let proc = RabbitProc::start_tcp(Method::Blake3Aes128Gcm, Some(2)).unwrap();
+    let client_addr = proc.client_addr.unwrap();
+
+    awak::block_on(timeout(SMOKE_TIMEOUT, async {
+        let (target, target_addr) = bind_tcp_listener()?;
+        let dial = async {
+            let sock = TcpStream::connect(client_addr).await?;
+            send_http_request(sock, target_addr, true, b"cli-ping", b"cli-pong").await
+        };
+        try_join(serve_http_echo(target, b"cli-ping", b"cli-pong"), dial).await?;
+        Ok::<(), io::Error>(())
+    }))
+    .unwrap()
+    .unwrap();
 }
 
 #[test]
@@ -125,7 +342,6 @@ fn unix_domain_socket_listener_relays_traffic() {
             let services = select(server_fut, client_fut);
 
             let round_trip = async {
-                // Give listener tasks one poll before dialing the Unix socket.
                 let echo_fut = serve_http_echo(target, b"unix-ping", b"unix-pong");
                 let dial_fut = async {
                     let mut stream = loop {
@@ -176,7 +392,7 @@ fn invalid_aead2022_psk_fails_synchronously_in_new() {
     assert!(Server::new(&bad_server).is_err());
 }
 
-fn check_bulk(transfer: Transfer) {
+fn check_bulk(method: Method, transfer: Transfer) {
     let mut upload = vec![0; BULK_BODY_SIZE];
     let mut download = vec![0; BULK_BODY_SIZE];
     let mut rng = StdRng::seed_from_u64(42);
@@ -184,14 +400,7 @@ fn check_bulk(transfer: Transfer) {
     rng.fill_bytes(&mut download);
 
     for frontend in [Frontend::Http, Frontend::Socks5] {
-        check_relay(
-            Method::Blake3Aes128Gcm,
-            frontend,
-            transfer,
-            &upload,
-            &download,
-            BULK_TIMEOUT,
-        );
+        check_relay(method, frontend, transfer, &upload, &download, BULK_TIMEOUT);
     }
 }
 

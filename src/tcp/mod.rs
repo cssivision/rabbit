@@ -16,7 +16,7 @@ use crate::addr::Address;
 use crate::{CHECK_INTERVAL, IDLE_TIMEOUT};
 
 pub(crate) use client::Client;
-pub(crate) use server::Forwarder;
+pub(crate) use server::serve;
 pub(crate) use stream::CryptoStream;
 
 /// Buffer size for bidirectional stream relay (64 KiB).

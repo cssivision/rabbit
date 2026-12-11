@@ -6,8 +6,6 @@ use std::str::FromStr;
 use bytes::BufMut;
 use futures_util::{AsyncRead, AsyncReadExt};
 
-use crate::resolver::resolve;
-
 pub const ATYP_IPV4: u8 = 1;
 pub const ATYP_DOMAIN: u8 = 3;
 pub const ATYP_IPV6: u8 = 4;
@@ -37,16 +35,6 @@ impl Address {
         match self {
             Self::Socket(addr) => addr.port(),
             Self::Domain(_, port) => *port,
-        }
-    }
-
-    pub async fn resolve(&self) -> io::Result<SocketAddr> {
-        match self {
-            Self::Socket(addr) => Ok(*addr),
-            Self::Domain(host, port) => {
-                let ip = resolve(host).await?;
-                Ok(SocketAddr::new(ip, *port))
-            }
         }
     }
 

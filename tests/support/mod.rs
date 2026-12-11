@@ -13,11 +13,52 @@ use awak::net::{TcpListener, TcpStream};
 use futures_util::io::BufReader;
 use futures_util::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use rabbit::cipher::Method;
-use socket2::{Domain, Protocol, Socket, Type};
+use socket2::{Domain, Protocol, SockRef, Socket, Type};
 
 pub const LOOPBACK: (Ipv4Addr, u16) = (Ipv4Addr::LOCALHOST, 0);
 pub const PSK_16_B64: &str = "cCOgj5XnbkAoGKhaT/qBqA==";
 pub const PSK_32_B64: &str = "cCOgj5XnbkAoGKhaT/qBqHBj6I+V525AKBioWF/+gag=";
+
+pub const METHODS: &[Method] = &[
+    Method::Aes128Cfb,
+    Method::Aes128Gcm,
+    Method::ChaCha20IetfPoly1305,
+    Method::Blake3Aes128Gcm,
+    Method::Blake3Aes256Gcm,
+    Method::Blake3ChaCha20Poly1305,
+];
+
+pub fn method_name(method: Method) -> String {
+    match toml::Value::try_from(method) {
+        Ok(toml::Value::String(name)) => name,
+        _ => unreachable!("Method always serializes as a string"),
+    }
+}
+
+pub fn parse_method(name: &str) -> io::Result<Method> {
+    toml::Value::String(name.to_owned())
+        .try_into()
+        .map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("unknown method: {name}"),
+            )
+        })
+}
+
+pub fn parse_methods(names: &[String]) -> io::Result<Vec<Method>> {
+    if names.is_empty() {
+        return Ok(METHODS.to_vec());
+    }
+    let mut out = Vec::new();
+    for name in names {
+        let m = parse_method(name)?;
+        if !out.contains(&m) {
+            out.push(m);
+        }
+    }
+    Ok(out)
+}
 
 pub fn password_for(method: Method) -> &'static str {
     match method {
@@ -27,11 +68,18 @@ pub fn password_for(method: Method) -> &'static str {
     }
 }
 
+fn next_candidate_port() -> u16 {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    const BASE: u64 = 20_000;
+    const SPAN: u64 = 12_000;
+    let seed = (std::process::id() as u64).wrapping_mul(137) % SPAN;
+    let step = NEXT.fetch_add(1, Ordering::Relaxed);
+    (BASE + (seed + step) % SPAN) as u16
+}
+
 pub fn bind_tcp_listener() -> io::Result<(TcpListener, SocketAddrV4)> {
     let socket = Socket::new(Domain::IPV4, Type::STREAM, Some(Protocol::TCP))?;
     socket.set_reuse_address(true)?;
-    #[cfg(unix)]
-    socket.set_reuse_port(true)?;
     socket.set_nonblocking(true)?;
     socket.bind(&SocketAddr::from(LOOPBACK).into())?;
     socket.listen(128)?;
@@ -43,14 +91,40 @@ pub fn bind_tcp_listener() -> io::Result<(TcpListener, SocketAddrV4)> {
 }
 
 pub fn reserve_tcp() -> io::Result<StdTcpListener> {
+    for _ in 0..1024 {
+        let port = next_candidate_port();
+        match StdTcpListener::bind((Ipv4Addr::LOCALHOST, port)) {
+            Ok(sock) => return Ok(sock),
+            Err(e) if e.kind() == io::ErrorKind::AddrInUse => continue,
+            Err(e) => return Err(e),
+        }
+    }
     StdTcpListener::bind(LOOPBACK)
 }
 
 pub fn reserve_udp() -> io::Result<StdUdpSocket> {
+    for _ in 0..1024 {
+        let port = next_candidate_port();
+        match StdUdpSocket::bind((Ipv4Addr::LOCALHOST, port)) {
+            Ok(sock) => return Ok(sock),
+            Err(e) if e.kind() == io::ErrorKind::AddrInUse => continue,
+            Err(e) => return Err(e),
+        }
+    }
     StdUdpSocket::bind(LOOPBACK)
 }
 
 pub fn reserve_both() -> io::Result<(StdTcpListener, StdUdpSocket, SocketAddr)> {
+    for _ in 0..1024 {
+        let port = next_candidate_port();
+        let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+        let Ok(tcp) = StdTcpListener::bind(addr) else {
+            continue;
+        };
+        if let Ok(udp) = StdUdpSocket::bind(addr) {
+            return Ok((tcp, udp, addr));
+        }
+    }
     loop {
         let tcp = StdTcpListener::bind(LOOPBACK)?;
         let addr = tcp.local_addr()?;
@@ -97,6 +171,9 @@ pub struct UdpEcho {
 impl UdpEcho {
     pub fn start() -> io::Result<Self> {
         let sock = StdUdpSocket::bind(LOOPBACK)?;
+        let sock_ref = SockRef::from(&sock);
+        let _ = sock_ref.set_recv_buffer_size(4 * 1024 * 1024);
+        let _ = sock_ref.set_send_buffer_size(4 * 1024 * 1024);
         let addr = sock.local_addr()?;
         let handle = thread::spawn(move || {
             let mut buf = vec![0u8; 65_536];

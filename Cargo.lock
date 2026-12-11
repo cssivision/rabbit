@@ -927,6 +927,7 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-rt",
+ "libc",
  "log",
  "md5",
  "rand 0.10.3",

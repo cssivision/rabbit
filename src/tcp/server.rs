@@ -1,4 +1,5 @@
 use std::io;
+use std::net::SocketAddr;
 use std::time::Duration;
 
 use awak::net::TcpStream;
@@ -6,41 +7,27 @@ use awak::time::timeout;
 use futures_util::{AsyncRead, AsyncWrite};
 
 use super::{CryptoStream, read_target_header, relay};
+use crate::addr::Address;
 use crate::cipher::Key;
-use crate::config::{self, Addr};
+use crate::config::Addr;
 use crate::net::Listener;
+use crate::resolver::resolve;
 
 const RESOLVE_TIMEOUT: Duration = Duration::from_secs(1);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(1);
 
-#[derive(Clone)]
-pub(crate) struct Forwarder {
-    local_addr: Addr,
-    key: Key,
-}
-
-impl Forwarder {
-    pub(crate) fn from_config(cfg: &config::Server) -> io::Result<Self> {
-        let key = Key::new(cfg.method, &cfg.password)?;
-        Ok(Self {
-            local_addr: cfg.local_addr.clone(),
-            key,
+pub(crate) async fn serve(local_addr: Addr, key: Key) -> io::Result<()> {
+    let listener = Listener::bind(&local_addr)?;
+    log::info!("listening on {local_addr:?}");
+    loop {
+        let mut socket = listener.accept().await?;
+        let key = key.clone();
+        awak::spawn(async move {
+            if let Err(e) = dispatch(key, &mut socket).await {
+                log::error!("failed to proxy; error={e}");
+            }
         })
-    }
-
-    pub(crate) async fn serve(self) -> io::Result<()> {
-        let listener = Listener::bind(&self.local_addr)?;
-        log::info!("listening on {:?}", self.local_addr);
-        loop {
-            let mut socket = listener.accept().await?;
-            let key = self.key.clone();
-            awak::spawn(async move {
-                if let Err(e) = dispatch(key, &mut socket).await {
-                    log::error!("failed to proxy; error={}", e);
-                }
-            })
-            .detach();
-        }
+        .detach();
     }
 }
 
@@ -55,10 +42,16 @@ where
     let target = read_target_header(&mut stream, method.is_aead2022()).await?;
     log::debug!("proxy to address: {}", target);
 
-    let addr = timeout(RESOLVE_TIMEOUT, target.resolve())
-        .await
-        .map_err(|e| io::Error::other(format!("resolve timeout: {e:?}")))?
-        .map_err(|e| io::Error::other(format!("resolve fail: {e:?}")))?;
+    let addr = match &target {
+        Address::Socket(addr) => *addr,
+        Address::Domain(host, port) => {
+            let ip = timeout(RESOLVE_TIMEOUT, resolve(host))
+                .await
+                .map_err(|e| io::Error::other(format!("resolve timeout: {e:?}")))?
+                .map_err(|e| io::Error::other(format!("resolve fail: {e:?}")))?;
+            SocketAddr::new(ip, *port)
+        }
+    };
     log::debug!("resolved target {} -> {}", target, addr);
 
     let mut upstream = timeout(CONNECT_TIMEOUT, TcpStream::connect(addr))

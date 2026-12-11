@@ -6,22 +6,96 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use bytes::{BufMut, BytesMut};
 use futures_util::{AsyncRead, AsyncWrite};
 
-use super::COPY_BUFFER_SIZE;
 use crate::cipher::{Decryptor, Encryptor, Key};
 
-const MAX_PAYLOAD_SIZE: usize = 0xffff;
 const MAX_MESSAGE_AGE_SECS: u64 = 30;
-
-#[derive(Clone, Copy)]
-enum Role {
-    Client,
-    Server,
-}
+const INITIAL_BUF_CAP: usize = 4096;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum StreamType {
     Request = 0,
     Response = 1,
+}
+
+impl StreamType {
+    fn header_len(self, seed_len: usize, tag_len: usize) -> usize {
+        let fixed = 1 + 8 + 2 + tag_len;
+        match self {
+            Self::Request => fixed,
+            Self::Response => fixed + seed_len,
+        }
+    }
+
+    fn encode_header(
+        self,
+        out: &mut BytesMut,
+        payload_len: usize,
+        peer_seed: Option<&[u8]>,
+    ) -> io::Result<()> {
+        let response_seed = match self {
+            Self::Request => None,
+            Self::Response => Some(peer_seed.ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "AEAD-2022 response written before request salt was read",
+                )
+            })?),
+        };
+
+        out.put_u8(self as u8);
+        out.put_u64(unix_timestamp());
+        if let Some(seed) = response_seed {
+            out.put_slice(seed);
+        }
+        out.put_u16(payload_len as u16);
+        Ok(())
+    }
+
+    fn decode_header(
+        self,
+        header: &[u8],
+        seed_len: usize,
+        max_payload: usize,
+        local_seed: &[u8],
+    ) -> io::Result<usize> {
+        if header[0] != self as u8 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "stream type mismatch",
+            ));
+        }
+
+        let timestamp = u64::from_be_bytes(header[1..9].try_into().unwrap());
+        if timestamp.abs_diff(unix_timestamp()) > MAX_MESSAGE_AGE_SECS {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "AEAD-2022 header timestamp skew exceeds 30s",
+            ));
+        }
+
+        let rest = match self {
+            Self::Request => &header[9..],
+            Self::Response => {
+                let (seed, tail) = header[9..].split_at(seed_len);
+                if seed != local_seed {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "AEAD-2022 response salt mismatch",
+                    ));
+                }
+                tail
+            }
+        };
+
+        let size = u16::from_be_bytes([rest[0], rest[1]]) as usize;
+        if (self == Self::Request && size == 0) || size > max_payload {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid AEAD-2022 initial payload size",
+            ));
+        }
+        Ok(size)
+    }
 }
 
 /// Lock-free async stream wrapper providing transparent Shadowsocks encryption and decryption.
@@ -31,315 +105,24 @@ pub(crate) struct CryptoStream<S> {
     writer: Writer,
 }
 
-struct Reader {
-    key: Key,
-    peer_seed: Vec<u8>,
-    seed_filled: usize,
-    dec: Option<Decryptor>,
-    buf: BytesMut,
-    pos: usize,
-    cap: usize,
-    aead: Option<AeadReader>,
-}
-
-struct Writer {
-    enc: Encryptor,
-    started: bool,
-    buf: BytesMut,
-    pos: usize,
-    cap: usize,
-    max_payload: usize,
-    aead: Option<AeadWriter>,
-}
-
 impl<S> CryptoStream<S> {
     pub(crate) fn client(key: Key, stream: S) -> Self {
-        Self::new(key, stream, Role::Client)
+        Self::new(key, stream, StreamType::Response, StreamType::Request)
     }
 
     pub(crate) fn server(key: Key, stream: S) -> Self {
-        Self::new(key, stream, Role::Server)
+        Self::new(key, stream, StreamType::Request, StreamType::Response)
     }
 
-    fn new(key: Key, stream: S, role: Role) -> Self {
-        let (read_type, write_type) = match role {
-            Role::Client => (StreamType::Response, StreamType::Request),
-            Role::Server => (StreamType::Request, StreamType::Response),
-        };
-        let method = key.method();
-        let is_aead = method.is_aead();
-        let is_aead2022 = method.is_aead2022();
-        let tag_len = method.tag_len();
-        let seed_len = method.seed_len();
-        let max_payload = method.max_payload_len();
-        let enc = key.encryptor();
-
+    fn new(key: Key, stream: S, read_type: StreamType, write_type: StreamType) -> Self {
+        let writer = Writer::new(&key, write_type);
+        let reader = Reader::new(key, read_type);
         Self {
             stream,
-            reader: Reader {
-                key,
-                peer_seed: vec![0u8; seed_len],
-                seed_filled: 0,
-                dec: None,
-                buf: BytesMut::with_capacity(4096),
-                pos: 0,
-                cap: 0,
-                aead: is_aead.then_some(AeadReader {
-                    tag_len,
-                    seed_len,
-                    state: AeadReaderState::Header,
-                    is_aead2022,
-                    stream_type: read_type,
-                }),
-            },
-            writer: Writer {
-                enc,
-                started: false,
-                buf: BytesMut::with_capacity(4096),
-                pos: 0,
-                cap: 0,
-                max_payload,
-                aead: is_aead.then_some(AeadWriter {
-                    tag_len,
-                    state: AeadWriterState::Header,
-                    is_aead2022,
-                    stream_type: write_type,
-                }),
-            },
+            reader,
+            writer,
         }
     }
-}
-
-enum AeadWriterState {
-    Header,
-    Payload,
-}
-
-struct AeadWriter {
-    tag_len: usize,
-    state: AeadWriterState,
-    is_aead2022: bool,
-    stream_type: StreamType,
-}
-
-impl AeadWriter {
-    fn write_aead2022_header(
-        &mut self,
-        out: &mut BytesMut,
-        payload_len: usize,
-        peer_seed: Option<&[u8]>,
-        enc: &mut Encryptor,
-    ) -> io::Result<()> {
-        let start = out.len();
-        out.put_u8(self.stream_type as u8);
-        out.put_u64(unix_timestamp());
-        if self.stream_type == StreamType::Response {
-            let Some(peer_seed) = peer_seed else {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "AEAD-2022 response written before request salt was read",
-                ));
-            };
-            out.put_slice(peer_seed);
-        }
-        out.put_u16(payload_len as u16);
-        out.resize(out.len() + self.tag_len, 0u8);
-        enc.seal_in_place(&mut out[start..])
-    }
-
-    fn seal_record(
-        &mut self,
-        out: &mut BytesMut,
-        payload: &[u8],
-        peer_seed: Option<&[u8]>,
-        enc: &mut Encryptor,
-    ) -> io::Result<()> {
-        let mut with_length = true;
-        if let AeadWriterState::Header = self.state {
-            if self.is_aead2022 {
-                self.write_aead2022_header(out, payload.len(), peer_seed, enc)?;
-                with_length = false;
-            }
-            self.state = AeadWriterState::Payload;
-        }
-
-        if with_length {
-            let start = out.len();
-            out.put_u16(payload.len() as u16);
-            out.resize(out.len() + self.tag_len, 0u8);
-            enc.seal_in_place(&mut out[start..])?;
-        }
-
-        let start = out.len();
-        out.put_slice(payload);
-        out.resize(out.len() + self.tag_len, 0u8);
-        enc.seal_in_place(&mut out[start..])
-    }
-}
-
-enum AeadReaderState {
-    Header,
-    Length,
-    Payload(usize),
-}
-
-struct AeadReader {
-    tag_len: usize,
-    seed_len: usize,
-    state: AeadReaderState,
-    is_aead2022: bool,
-    stream_type: StreamType,
-}
-
-impl AeadReader {
-    fn parse_aead2022_header(&self, header: &[u8], request_seed: &[u8]) -> io::Result<usize> {
-        let stream_type = header[0];
-        if stream_type != self.stream_type as u8 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "stream type mismatch",
-            ));
-        }
-        let timestamp = u64::from_be_bytes(header[1..9].try_into().unwrap());
-        if timestamp.abs_diff(unix_timestamp()) > MAX_MESSAGE_AGE_SECS {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "AEAD-2022 header timestamp skew exceeds 30s",
-            ));
-        }
-        let mut rest = &header[9..];
-        if stream_type == StreamType::Response as u8 {
-            let (seed, tail) = rest.split_at(self.seed_len);
-            if seed != request_seed {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "AEAD-2022 response salt mismatch",
-                ));
-            }
-            rest = tail;
-        }
-        let size = u16::from_be_bytes([rest[0], rest[1]]) as usize;
-        if size > MAX_PAYLOAD_SIZE {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "payload size is too large",
-            ));
-        }
-        Ok(size)
-    }
-
-    fn poll_read_record<S>(
-        &mut self,
-        cx: &mut Context<'_>,
-        stream: &mut S,
-        dec: &mut Decryptor,
-        request_seed: &[u8],
-        buf: &mut BytesMut,
-    ) -> Poll<io::Result<usize>>
-    where
-        S: AsyncRead + Unpin + ?Sized,
-    {
-        loop {
-            match self.state {
-                AeadReaderState::Header => {
-                    if !self.is_aead2022 {
-                        self.state = AeadReaderState::Length;
-                        continue;
-                    }
-                    let header_size = match self.stream_type {
-                        StreamType::Request => 11 + self.tag_len,
-                        StreamType::Response => 11 + self.seed_len + self.tag_len,
-                    };
-                    let n = ready!(poll_read_exact(stream, cx, buf, header_size))?;
-                    if n < header_size {
-                        return Poll::Ready(Ok(0));
-                    }
-                    dec.open_in_place(&mut buf[..header_size])?;
-                    let size = self
-                        .parse_aead2022_header(&buf[..header_size - self.tag_len], request_seed)?;
-                    buf.clear();
-                    self.state = AeadReaderState::Payload(size);
-                }
-                AeadReaderState::Length => {
-                    let length_size = 2 + self.tag_len;
-                    let n = ready!(poll_read_exact(stream, cx, buf, length_size))?;
-                    if n < length_size {
-                        return Poll::Ready(Ok(0));
-                    }
-                    dec.open_in_place(&mut buf[..length_size])?;
-                    let size = u16::from_be_bytes([buf[0], buf[1]]) as usize;
-                    if size > MAX_PAYLOAD_SIZE {
-                        return Poll::Ready(Err(io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            "payload size is too large",
-                        )));
-                    }
-                    buf.clear();
-                    self.state = AeadReaderState::Payload(size);
-                }
-                AeadReaderState::Payload(size) => {
-                    let record_size = size + self.tag_len;
-                    let n = ready!(poll_read_exact(stream, cx, buf, record_size))?;
-                    if n < record_size {
-                        return Poll::Ready(Ok(0));
-                    }
-                    dec.open_in_place(&mut buf[..record_size])?;
-                    buf.truncate(size);
-                    self.state = AeadReaderState::Length;
-                    return Poll::Ready(Ok(size));
-                }
-            }
-        }
-    }
-}
-
-fn unix_timestamp() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
-}
-
-fn poll_read_uninit<S>(
-    stream: &mut S,
-    cx: &mut Context<'_>,
-    buf: &mut BytesMut,
-    len: usize,
-) -> Poll<io::Result<usize>>
-where
-    S: AsyncRead + Unpin + ?Sized,
-{
-    if len == 0 {
-        return Poll::Ready(Ok(0));
-    }
-    buf.reserve(len);
-    // SAFETY: `chunk_mut` yields at least `len` bytes of spare capacity, and `poll_read`
-    // reports the exact count of bytes initialized at the front of that slice.
-    let spare = unsafe { std::slice::from_raw_parts_mut(buf.chunk_mut().as_mut_ptr(), len) };
-    let n = ready!(Pin::new(stream).poll_read(cx, spare))?;
-    if n > 0 {
-        unsafe { buf.advance_mut(n) };
-    }
-    Poll::Ready(Ok(n))
-}
-
-fn poll_read_exact<S>(
-    stream: &mut S,
-    cx: &mut Context<'_>,
-    buf: &mut BytesMut,
-    len: usize,
-) -> Poll<io::Result<usize>>
-where
-    S: AsyncRead + Unpin + ?Sized,
-{
-    while buf.len() < len {
-        let want = len - buf.len();
-        let n = ready!(poll_read_uninit(stream, cx, buf, want))?;
-        if n == 0 {
-            break;
-        }
-    }
-    Poll::Ready(Ok(buf.len()))
 }
 
 impl<S> AsyncRead for CryptoStream<S>
@@ -356,64 +139,7 @@ where
             reader,
             writer,
         } = &mut *self;
-
-        if reader.dec.is_none() {
-            while reader.seed_filled < reader.peer_seed.len() {
-                let n = ready!(
-                    Pin::new(&mut *stream)
-                        .poll_read(cx, &mut reader.peer_seed[reader.seed_filled..])
-                )?;
-                if n == 0 {
-                    return Poll::Ready(Ok(0));
-                }
-                reader.seed_filled += n;
-            }
-            reader.dec = Some(reader.key.decryptor(&reader.peer_seed));
-        }
-
-        loop {
-            if reader.pos < reader.cap {
-                let n = buf.len().min(reader.cap - reader.pos);
-                buf[..n].copy_from_slice(&reader.buf[reader.pos..reader.pos + n]);
-                reader.pos += n;
-                if reader.pos == reader.cap {
-                    reader.buf.clear();
-                    reader.pos = 0;
-                    reader.cap = 0;
-                }
-                return Poll::Ready(Ok(n));
-            }
-
-            let dec = reader.dec.as_mut().expect("decryptor initialized");
-            let len = match &mut reader.aead {
-                Some(aead) => ready!(aead.poll_read_record(
-                    cx,
-                    &mut *stream,
-                    dec,
-                    writer.enc.seed(),
-                    &mut reader.buf,
-                ))?,
-                None => {
-                    reader.buf.clear();
-                    let n = ready!(poll_read_uninit(
-                        &mut *stream,
-                        cx,
-                        &mut reader.buf,
-                        COPY_BUFFER_SIZE
-                    ))?;
-                    if n == 0 {
-                        return Poll::Ready(Ok(0));
-                    }
-                    dec.open_in_place(&mut reader.buf[..n])?;
-                    n
-                }
-            };
-            if len == 0 {
-                return Poll::Ready(Ok(0));
-            }
-            reader.pos = 0;
-            reader.cap = len;
-        }
+        reader.poll_read(cx, stream, buf, writer.local_seed())
     }
 }
 
@@ -431,66 +157,459 @@ where
             reader,
             writer,
         } = &mut *self;
-
-        let buf = &buf[..buf.len().min(writer.max_payload)];
-        let first_chunk = !writer.started;
-        let mut accepted = false;
-
-        loop {
-            while writer.pos < writer.cap {
-                let result =
-                    Pin::new(&mut *stream).poll_write(cx, &writer.buf[writer.pos..writer.cap]);
-                if accepted && result.is_pending() {
-                    return Poll::Ready(Ok(buf.len()));
-                }
-                let n = ready!(result)?;
-                if n == 0 {
-                    return Poll::Ready(Err(io::Error::new(
-                        io::ErrorKind::WriteZero,
-                        "write zero byte into writer",
-                    )));
-                }
-                writer.pos += n;
-            }
-
-            if accepted || buf.is_empty() {
-                return Poll::Ready(Ok(buf.len()));
-            }
-
-            writer.buf.clear();
-            if first_chunk {
-                writer.started = true;
-                writer.buf.put_slice(writer.enc.seed());
-            }
-            let seed_len = if first_chunk {
-                writer.enc.seed().len()
-            } else {
-                0
-            };
-
-            let peer_seed = reader.dec.is_some().then_some(reader.peer_seed.as_slice());
-            match &mut writer.aead {
-                Some(aead) => aead.seal_record(&mut writer.buf, buf, peer_seed, &mut writer.enc)?,
-                None => {
-                    writer.buf.put_slice(buf);
-                    writer.enc.seal_in_place(&mut writer.buf[seed_len..])?;
-                }
-            }
-            writer.pos = 0;
-            writer.cap = writer.buf.len();
-            accepted = true;
-        }
+        writer.poll_write(cx, stream, buf, reader.peer_seed())
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        ready!(self.as_mut().poll_write(cx, &[]))?;
-        Pin::new(&mut self.stream).poll_flush(cx)
+        let Self { stream, writer, .. } = &mut *self;
+        writer.poll_flush(cx, stream)
     }
 
     fn poll_close(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        ready!(self.as_mut().poll_flush(cx))?;
-        Pin::new(&mut self.stream).poll_close(cx)
+        let Self { stream, writer, .. } = &mut *self;
+        ready!(writer.poll_flush(cx, stream))?;
+        Pin::new(stream).poll_close(cx)
     }
+}
+
+struct Reader {
+    key: Key,
+    peer_seed: Vec<u8>,
+    seed_filled: usize,
+    dec: Option<Decryptor>,
+    decoder: Decoder,
+}
+
+enum Decoder {
+    Stream,
+    Aead(AeadDecoder),
+}
+
+impl Reader {
+    fn new(key: Key, read_type: StreamType) -> Self {
+        let method = key.method();
+        let seed_len = method.seed_len();
+        let decoder = if method.is_aead() {
+            Decoder::Aead(AeadDecoder::new(
+                method.tag_len(),
+                seed_len,
+                method.max_payload_len(),
+                method.is_aead2022().then_some(read_type),
+            ))
+        } else {
+            Decoder::Stream
+        };
+
+        Self {
+            key,
+            peer_seed: vec![0u8; seed_len],
+            seed_filled: 0,
+            dec: None,
+            decoder,
+        }
+    }
+
+    fn peer_seed(&self) -> Option<&[u8]> {
+        self.dec.is_some().then_some(self.peer_seed.as_slice())
+    }
+
+    fn poll_init_decryptor<S>(
+        &mut self,
+        cx: &mut Context<'_>,
+        stream: &mut S,
+    ) -> Poll<io::Result<bool>>
+    where
+        S: AsyncRead + Unpin + ?Sized,
+    {
+        while self.seed_filled < self.peer_seed.len() {
+            let n = ready!(
+                Pin::new(&mut *stream).poll_read(cx, &mut self.peer_seed[self.seed_filled..])
+            )?;
+            if n == 0 {
+                return if self.seed_filled == 0 {
+                    Poll::Ready(Ok(false))
+                } else {
+                    Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "truncated cipher seed",
+                    )))
+                };
+            }
+            self.seed_filled += n;
+        }
+        self.dec = Some(self.key.decryptor(&self.peer_seed));
+        Poll::Ready(Ok(true))
+    }
+
+    fn poll_read<S>(
+        &mut self,
+        cx: &mut Context<'_>,
+        stream: &mut S,
+        dst: &mut [u8],
+        local_seed: &[u8],
+    ) -> Poll<io::Result<usize>>
+    where
+        S: AsyncRead + Unpin + ?Sized,
+    {
+        if dst.is_empty() {
+            return Poll::Ready(Ok(0));
+        }
+        if self.dec.is_none() && !ready!(self.poll_init_decryptor(cx, stream))? {
+            return Poll::Ready(Ok(0));
+        }
+
+        let dec = self.dec.as_mut().expect("decryptor initialized");
+        match &mut self.decoder {
+            Decoder::Stream => {
+                let n = ready!(Pin::new(stream).poll_read(cx, dst))?;
+                if n > 0 {
+                    dec.open_in_place(&mut dst[..n])?;
+                }
+                Poll::Ready(Ok(n))
+            }
+            Decoder::Aead(aead) => {
+                if !aead.has_buffered()
+                    && ready!(aead.poll_next_record(cx, stream, dec, local_seed))? == 0
+                {
+                    return Poll::Ready(Ok(0));
+                }
+                Poll::Ready(Ok(aead.drain(dst)))
+            }
+        }
+    }
+}
+
+enum FrameState {
+    Aead2022Header(StreamType),
+    Length,
+    Payload(usize),
+}
+
+struct AeadDecoder {
+    tag_len: usize,
+    seed_len: usize,
+    max_payload: usize,
+    state: FrameState,
+    buf: Vec<u8>,
+    filled: usize,
+    pos: usize,
+    cap: usize,
+}
+
+impl AeadDecoder {
+    fn new(
+        tag_len: usize,
+        seed_len: usize,
+        max_payload: usize,
+        aead2022_header: Option<StreamType>,
+    ) -> Self {
+        let state = match aead2022_header {
+            Some(stream_type) => FrameState::Aead2022Header(stream_type),
+            None => FrameState::Length,
+        };
+        Self {
+            tag_len,
+            seed_len,
+            max_payload,
+            state,
+            buf: Vec::with_capacity(INITIAL_BUF_CAP),
+            filled: 0,
+            pos: 0,
+            cap: 0,
+        }
+    }
+
+    fn has_buffered(&self) -> bool {
+        self.pos < self.cap
+    }
+
+    fn drain(&mut self, dst: &mut [u8]) -> usize {
+        let n = dst.len().min(self.cap - self.pos);
+        dst[..n].copy_from_slice(&self.buf[self.pos..self.pos + n]);
+        self.pos += n;
+        if self.pos == self.cap {
+            self.pos = 0;
+            self.cap = 0;
+        }
+        n
+    }
+
+    fn poll_read_exact<S>(
+        &mut self,
+        cx: &mut Context<'_>,
+        stream: &mut S,
+        len: usize,
+    ) -> Poll<io::Result<usize>>
+    where
+        S: AsyncRead + Unpin + ?Sized,
+    {
+        if self.buf.len() < len {
+            self.buf.resize(len, 0);
+        }
+        while self.filled < len {
+            let want = len - self.filled;
+            let n = ready!(Pin::new(&mut *stream).poll_read(cx, &mut self.buf[self.filled..len]))?;
+            if n == 0 {
+                break;
+            }
+            if n > want {
+                return Poll::Ready(Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "reader returned more bytes than requested",
+                )));
+            }
+            self.filled += n;
+        }
+        Poll::Ready(Ok(self.filled))
+    }
+
+    fn poll_next_record<S>(
+        &mut self,
+        cx: &mut Context<'_>,
+        stream: &mut S,
+        dec: &mut Decryptor,
+        local_seed: &[u8],
+    ) -> Poll<io::Result<usize>>
+    where
+        S: AsyncRead + Unpin + ?Sized,
+    {
+        loop {
+            match self.state {
+                FrameState::Aead2022Header(stream_type) => {
+                    let header_size = stream_type.header_len(self.seed_len, self.tag_len);
+                    let n = ready!(self.poll_read_exact(cx, stream, header_size))?;
+                    if n < header_size {
+                        return Poll::Ready(Err(io::Error::new(
+                            io::ErrorKind::UnexpectedEof,
+                            "truncated AEAD-2022 header",
+                        )));
+                    }
+                    self.filled = 0;
+                    dec.open_in_place(&mut self.buf[..header_size])?;
+                    let size = stream_type.decode_header(
+                        &self.buf[..header_size - self.tag_len],
+                        self.seed_len,
+                        self.max_payload,
+                        local_seed,
+                    )?;
+                    self.state = FrameState::Payload(size);
+                }
+                FrameState::Length => {
+                    let length_size = 2 + self.tag_len;
+                    let n = ready!(self.poll_read_exact(cx, stream, length_size))?;
+                    if n == 0 {
+                        return Poll::Ready(Ok(0));
+                    }
+                    if n < length_size {
+                        return Poll::Ready(Err(io::Error::new(
+                            io::ErrorKind::UnexpectedEof,
+                            "truncated AEAD length header",
+                        )));
+                    }
+                    self.filled = 0;
+                    dec.open_in_place(&mut self.buf[..length_size])?;
+                    let size = u16::from_be_bytes([self.buf[0], self.buf[1]]) as usize;
+                    if size == 0 || size > self.max_payload {
+                        return Poll::Ready(Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "invalid AEAD payload size",
+                        )));
+                    }
+                    self.state = FrameState::Payload(size);
+                }
+                FrameState::Payload(size) => {
+                    let record_size = size + self.tag_len;
+                    let n = ready!(self.poll_read_exact(cx, stream, record_size))?;
+                    if n < record_size {
+                        return Poll::Ready(Err(io::Error::new(
+                            io::ErrorKind::UnexpectedEof,
+                            "truncated AEAD payload",
+                        )));
+                    }
+                    self.filled = 0;
+                    dec.open_in_place(&mut self.buf[..record_size])?;
+                    self.state = FrameState::Length;
+                    if size > 0 {
+                        self.pos = 0;
+                        self.cap = size;
+                        return Poll::Ready(Ok(size));
+                    }
+                }
+            }
+        }
+    }
+}
+
+enum Encoder {
+    Stream,
+    Aead {
+        tag_len: usize,
+    },
+    Aead2022Header {
+        tag_len: usize,
+        stream_type: StreamType,
+    },
+}
+
+struct Writer {
+    enc: Encryptor,
+    started: bool,
+    buf: BytesMut,
+    pos: usize,
+    cap: usize,
+    max_payload: usize,
+    encoder: Encoder,
+}
+
+impl Writer {
+    fn new(key: &Key, write_type: StreamType) -> Self {
+        let method = key.method();
+        let encoder = if method.is_aead2022() {
+            Encoder::Aead2022Header {
+                tag_len: method.tag_len(),
+                stream_type: write_type,
+            }
+        } else if method.is_aead() {
+            Encoder::Aead {
+                tag_len: method.tag_len(),
+            }
+        } else {
+            Encoder::Stream
+        };
+
+        Self {
+            enc: key.encryptor(),
+            started: false,
+            buf: BytesMut::with_capacity(INITIAL_BUF_CAP),
+            pos: 0,
+            cap: 0,
+            max_payload: method.max_payload_len(),
+            encoder,
+        }
+    }
+
+    fn local_seed(&self) -> &[u8] {
+        self.enc.seed()
+    }
+
+    fn poll_drain<S>(&mut self, cx: &mut Context<'_>, stream: &mut S) -> Poll<io::Result<()>>
+    where
+        S: AsyncWrite + Unpin + ?Sized,
+    {
+        while self.pos < self.cap {
+            let n = ready!(Pin::new(&mut *stream).poll_write(cx, &self.buf[self.pos..self.cap]))?;
+            if n == 0 {
+                return Poll::Ready(Err(io::Error::new(
+                    io::ErrorKind::WriteZero,
+                    "write zero byte into writer",
+                )));
+            }
+            self.pos += n;
+        }
+        Poll::Ready(Ok(()))
+    }
+
+    fn encode_chunk(&mut self, payload: &[u8], peer_seed: Option<&[u8]>) -> io::Result<()> {
+        self.buf.clear();
+        let seed_len = if !self.started {
+            self.buf.put_slice(self.enc.seed());
+            self.enc.seed().len()
+        } else {
+            0
+        };
+
+        let res = match self.encoder {
+            Encoder::Stream => {
+                self.buf.put_slice(payload);
+                self.enc.seal_in_place(&mut self.buf[seed_len..])
+            }
+            Encoder::Aead { tag_len } => seal_block(&mut self.buf, &mut self.enc, tag_len, |out| {
+                out.put_u16(payload.len() as u16);
+                Ok(())
+            })
+            .and_then(|()| {
+                seal_block(&mut self.buf, &mut self.enc, tag_len, |out| {
+                    out.put_slice(payload);
+                    Ok(())
+                })
+            }),
+            Encoder::Aead2022Header {
+                tag_len,
+                stream_type,
+            } => seal_block(&mut self.buf, &mut self.enc, tag_len, |out| {
+                stream_type.encode_header(out, payload.len(), peer_seed)
+            })
+            .and_then(|()| {
+                seal_block(&mut self.buf, &mut self.enc, tag_len, |out| {
+                    out.put_slice(payload);
+                    Ok(())
+                })
+            })
+            .map(|()| {
+                self.encoder = Encoder::Aead { tag_len };
+            }),
+        };
+
+        if let Err(err) = res {
+            self.buf.clear();
+            return Err(err);
+        }
+
+        self.started = true;
+        self.pos = 0;
+        self.cap = self.buf.len();
+        Ok(())
+    }
+
+    fn poll_write<S>(
+        &mut self,
+        cx: &mut Context<'_>,
+        stream: &mut S,
+        src: &[u8],
+        peer_seed: Option<&[u8]>,
+    ) -> Poll<io::Result<usize>>
+    where
+        S: AsyncWrite + Unpin + ?Sized,
+    {
+        ready!(self.poll_drain(cx, stream))?;
+        let chunk = &src[..src.len().min(self.max_payload)];
+        if chunk.is_empty() {
+            return Poll::Ready(Ok(0));
+        }
+
+        self.encode_chunk(chunk, peer_seed)?;
+        match self.poll_drain(cx, stream) {
+            Poll::Ready(Err(err)) => Poll::Ready(Err(err)),
+            Poll::Ready(Ok(())) | Poll::Pending => Poll::Ready(Ok(chunk.len())),
+        }
+    }
+
+    fn poll_flush<S>(&mut self, cx: &mut Context<'_>, stream: &mut S) -> Poll<io::Result<()>>
+    where
+        S: AsyncWrite + Unpin + ?Sized,
+    {
+        ready!(self.poll_drain(cx, stream))?;
+        Pin::new(stream).poll_flush(cx)
+    }
+}
+
+fn seal_block(
+    out: &mut BytesMut,
+    enc: &mut Encryptor,
+    tag_len: usize,
+    write_body: impl FnOnce(&mut BytesMut) -> io::Result<()>,
+) -> io::Result<()> {
+    let start = out.len();
+    write_body(out)?;
+    out.resize(out.len() + tag_len, 0u8);
+    enc.seal_in_place(&mut out[start..])
+}
+
+fn unix_timestamp() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
 }
 
 #[cfg(test)]
@@ -533,6 +652,103 @@ mod tests {
             self.closed = true;
             Poll::Ready(Ok(()))
         }
+    }
+
+    struct DripReader {
+        wire: Vec<u8>,
+        pos: usize,
+        yield_pending: bool,
+    }
+
+    impl AsyncRead for DripReader {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &mut [u8],
+        ) -> Poll<io::Result<usize>> {
+            if self.pos >= self.wire.len() {
+                return Poll::Ready(Ok(0));
+            }
+            self.yield_pending = !self.yield_pending;
+            if self.yield_pending {
+                cx.waker().wake_by_ref();
+                return Poll::Pending;
+            }
+            let n = buf.len().min(3).min(self.wire.len() - self.pos);
+            buf[..n].copy_from_slice(&self.wire[self.pos..self.pos + n]);
+            self.pos += n;
+            Poll::Ready(Ok(n))
+        }
+    }
+
+    struct MockDuplex {
+        inbound: Cursor<Vec<u8>>,
+        outbound: Vec<u8>,
+    }
+
+    impl AsyncRead for MockDuplex {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &mut [u8],
+        ) -> Poll<io::Result<usize>> {
+            Pin::new(&mut self.inbound).poll_read(cx, buf)
+        }
+    }
+
+    impl AsyncWrite for MockDuplex {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            self.outbound.extend_from_slice(buf);
+            Poll::Ready(Ok(buf.len()))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_close(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    fn seal_aead2022_response(
+        key: &Key,
+        req_salt: &[u8],
+        first: &[u8],
+        follow_ups: &[&[u8]],
+    ) -> Vec<u8> {
+        let tag_len = key.method().tag_len();
+        let mut enc = key.encryptor();
+        let mut wire = BytesMut::new();
+        wire.put_slice(enc.seed());
+
+        seal_block(&mut wire, &mut enc, tag_len, |out| {
+            StreamType::Response.encode_header(out, first.len(), Some(req_salt))
+        })
+        .unwrap();
+        seal_block(&mut wire, &mut enc, tag_len, |out| {
+            out.put_slice(first);
+            Ok(())
+        })
+        .unwrap();
+
+        for chunk in follow_ups {
+            seal_block(&mut wire, &mut enc, tag_len, |out| {
+                out.put_u16(chunk.len() as u16);
+                Ok(())
+            })
+            .unwrap();
+            seal_block(&mut wire, &mut enc, tag_len, |out| {
+                out.put_slice(chunk);
+                Ok(())
+            })
+            .unwrap();
+        }
+        wire.to_vec()
     }
 
     #[test]
@@ -584,6 +800,184 @@ mod tests {
             let mut plaintext = Vec::new();
             reader.read_to_end(&mut plaintext).await.unwrap();
             assert_eq!(plaintext, [input.as_slice(), tail].concat());
+        });
+    }
+
+    #[test]
+    fn cipher_read_across_fragmented_records_and_stream() {
+        for (method, password) in [
+            (Method::Aes128Gcm, "password"),
+            (Method::Blake3Aes128Gcm, "cCOgj5XnbkAoGKhaT/qBqA=="),
+            (Method::Aes256Cfb, "password"),
+        ] {
+            let key = Key::new(method, password).unwrap();
+            let chunks: &[&[u8]] = &[b"alpha", &[0x5au8; 512], b"omega"];
+            let expected = chunks.concat();
+
+            awak::block_on(async {
+                let mut writer = CryptoStream::client(key.clone(), Vec::new());
+                for chunk in chunks {
+                    writer.write_all(chunk).await.unwrap();
+                }
+                writer.close().await.unwrap();
+
+                let mut reader = CryptoStream::server(
+                    key,
+                    DripReader {
+                        wire: writer.stream,
+                        pos: 0,
+                        yield_pending: false,
+                    },
+                );
+                let mut decoded = Vec::new();
+                let mut scratch = [0u8; 7];
+                loop {
+                    let n = reader.read(&mut scratch).await.unwrap();
+                    if n == 0 {
+                        break;
+                    }
+                    decoded.extend_from_slice(&scratch[..n]);
+                }
+                assert_eq!(decoded, expected);
+            });
+        }
+    }
+
+    #[test]
+    fn aead2022_zero_length_initial_response_payload_does_not_spoof_eof() {
+        let key = Key::new(Method::Blake3Aes128Gcm, "cCOgj5XnbkAoGKhaT/qBqA==").unwrap();
+
+        awak::block_on(async {
+            let mut client = CryptoStream::client(
+                key.clone(),
+                MockDuplex {
+                    inbound: Cursor::new(Vec::new()),
+                    outbound: Vec::new(),
+                },
+            );
+            client.write_all(b"ping").await.unwrap();
+            let req_salt = client.writer.local_seed().to_vec();
+
+            client.stream.inbound =
+                Cursor::new(seal_aead2022_response(&key, &req_salt, &[], &[b"world"]));
+            let mut out = Vec::new();
+            client.read_to_end(&mut out).await.unwrap();
+            assert_eq!(out, b"world");
+
+            // 0-length initial response followed by clean EOF returns 0 cleanly.
+            let mut client_eof = CryptoStream::client(
+                key.clone(),
+                MockDuplex {
+                    inbound: Cursor::new(Vec::new()),
+                    outbound: Vec::new(),
+                },
+            );
+            let eof_salt = client_eof.writer.local_seed().to_vec();
+            client_eof.stream.inbound =
+                Cursor::new(seal_aead2022_response(&key, &eof_salt, &[], &[]));
+            let mut empty_out = Vec::new();
+            client_eof.read_to_end(&mut empty_out).await.unwrap();
+            assert!(empty_out.is_empty());
+        });
+    }
+
+    #[test]
+    fn truncated_streams_report_unexpected_eof_while_boundary_eof_is_clean() {
+        let aead_key = Key::new(Method::Aes128Gcm, "password").unwrap();
+        let aead2022_key = Key::new(Method::Blake3Aes128Gcm, "cCOgj5XnbkAoGKhaT/qBqA==").unwrap();
+
+        awak::block_on(async {
+            let mut empty_reader = CryptoStream::server(aead_key.clone(), Cursor::new(Vec::new()));
+            let mut out = Vec::new();
+            empty_reader.read_to_end(&mut out).await.unwrap();
+            assert!(out.is_empty());
+
+            // Valid SIP004 stream: 16B salt + 18B length + (5 + 16)B payload.
+            let mut writer = CryptoStream::client(aead_key.clone(), Vec::new());
+            writer.write_all(b"hello").await.unwrap();
+            let wire = writer.stream;
+            for cut in [5usize, 16 + 5, 16 + 18 + 3] {
+                let mut reader =
+                    CryptoStream::server(aead_key.clone(), Cursor::new(wire[..cut].to_vec()));
+                let err = reader.read_to_end(&mut Vec::new()).await.unwrap_err();
+                assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof, "cut={cut}");
+            }
+
+            // Valid AEAD-2022 stream truncated right after salt or mid-header.
+            let mut w2022 = CryptoStream::client(aead2022_key.clone(), Vec::new());
+            w2022.write_all(b"hello").await.unwrap();
+            let wire2022 = w2022.stream;
+            for cut in [16usize, 16 + 10] {
+                let mut reader = CryptoStream::server(
+                    aead2022_key.clone(),
+                    Cursor::new(wire2022[..cut].to_vec()),
+                );
+                let err = reader.read_to_end(&mut Vec::new()).await.unwrap_err();
+                assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof, "cut2022={cut}");
+            }
+        });
+    }
+
+    #[test]
+    fn sip004_rejects_zero_or_oversized_length_above_0x3fff() {
+        let key = Key::new(Method::Aes128Gcm, "password").unwrap();
+        let tag_len = key.method().tag_len();
+
+        awak::block_on(async {
+            for bad_len in [0u16, 0x4000u16] {
+                let mut enc = key.encryptor();
+                let mut wire = BytesMut::new();
+                wire.put_slice(enc.seed());
+                seal_block(&mut wire, &mut enc, tag_len, |out| {
+                    out.put_u16(bad_len);
+                    Ok(())
+                })
+                .unwrap();
+
+                let mut reader = CryptoStream::server(key.clone(), Cursor::new(wire.to_vec()));
+                let err = reader.read(&mut [0u8; 16]).await.unwrap_err();
+                assert_eq!(err.kind(), io::ErrorKind::InvalidData, "len={bad_len:#x}");
+            }
+        });
+    }
+
+    #[test]
+    fn aead2022_server_write_before_reading_seed_recovers_cleanly() {
+        let key = Key::new(Method::Blake3Aes128Gcm, "cCOgj5XnbkAoGKhaT/qBqA==").unwrap();
+
+        awak::block_on(async {
+            let mut client = CryptoStream::client(
+                key.clone(),
+                MockDuplex {
+                    inbound: Cursor::new(Vec::new()),
+                    outbound: Vec::new(),
+                },
+            );
+            client.write_all(b"ping").await.unwrap();
+
+            let mut server = CryptoStream::server(
+                key,
+                MockDuplex {
+                    inbound: Cursor::new(client.stream.outbound.clone()),
+                    outbound: Vec::new(),
+                },
+            );
+
+            let err = server.write(b"pong").await.unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+            assert!(!server.writer.started);
+
+            let mut req = [0u8; 4];
+            server.read_exact(&mut req).await.unwrap();
+            assert_eq!(&req, b"ping");
+
+            server.write_all(b"pong").await.unwrap();
+            server.close().await.unwrap();
+
+            client.stream.inbound = Cursor::new(server.stream.outbound);
+            let mut resp = Vec::new();
+            client.read_to_end(&mut resp).await.unwrap();
+            assert_eq!(resp, b"pong");
         });
     }
 }
