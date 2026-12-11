@@ -90,46 +90,66 @@ pub fn bind_tcp_listener() -> io::Result<(TcpListener, SocketAddrV4)> {
     Ok((listener, addr))
 }
 
-pub fn reserve_tcp() -> io::Result<StdTcpListener> {
-    for _ in 0..1024 {
-        let port = next_candidate_port();
-        match StdTcpListener::bind((Ipv4Addr::LOCALHOST, port)) {
-            Ok(sock) => return Ok(sock),
-            Err(e) if e.kind() == io::ErrorKind::AddrInUse => continue,
-            Err(e) => return Err(e),
-        }
+/// Reserved loopback address whose port was verified unused and closed immediately so
+/// concurrent `Command::spawn` (`fork`+`exec`) in other test threads cannot inherit the FD.
+pub struct ReservedPort(SocketAddr);
+
+impl ReservedPort {
+    pub fn local_addr(&self) -> io::Result<SocketAddr> {
+        Ok(self.0)
     }
-    StdTcpListener::bind(LOOPBACK)
 }
 
-pub fn reserve_udp() -> io::Result<StdUdpSocket> {
-    for _ in 0..1024 {
-        let port = next_candidate_port();
-        match StdUdpSocket::bind((Ipv4Addr::LOCALHOST, port)) {
-            Ok(sock) => return Ok(sock),
-            Err(e) if e.kind() == io::ErrorKind::AddrInUse => continue,
-            Err(e) => return Err(e),
-        }
-    }
-    StdUdpSocket::bind(LOOPBACK)
+impl Drop for ReservedPort {
+    fn drop(&mut self) {}
 }
 
-pub fn reserve_both() -> io::Result<(StdTcpListener, StdUdpSocket, SocketAddr)> {
+pub fn reserve_tcp() -> io::Result<ReservedPort> {
     for _ in 0..1024 {
         let port = next_candidate_port();
         let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
-        let Ok(tcp) = StdTcpListener::bind(addr) else {
+        let socket = Socket::new(Domain::IPV4, Type::STREAM, Some(Protocol::TCP))?;
+        match socket.bind(&addr.into()) {
+            Ok(()) => return Ok(ReservedPort(addr)),
+            Err(e) if e.kind() == io::ErrorKind::AddrInUse => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    let sock = StdTcpListener::bind(LOOPBACK)?;
+    Ok(ReservedPort(sock.local_addr()?))
+}
+
+pub fn reserve_udp() -> io::Result<ReservedPort> {
+    for _ in 0..1024 {
+        let port = next_candidate_port();
+        let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+        match StdUdpSocket::bind(addr) {
+            Ok(_) => return Ok(ReservedPort(addr)),
+            Err(e) if e.kind() == io::ErrorKind::AddrInUse => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    let sock = StdUdpSocket::bind(LOOPBACK)?;
+    Ok(ReservedPort(sock.local_addr()?))
+}
+
+pub fn reserve_both() -> io::Result<(ReservedPort, ReservedPort, SocketAddr)> {
+    for _ in 0..1024 {
+        let port = next_candidate_port();
+        let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+        let socket = Socket::new(Domain::IPV4, Type::STREAM, Some(Protocol::TCP))?;
+        if socket.bind(&addr.into()).is_err() {
             continue;
-        };
-        if let Ok(udp) = StdUdpSocket::bind(addr) {
-            return Ok((tcp, udp, addr));
+        }
+        if StdUdpSocket::bind(addr).is_ok() {
+            return Ok((ReservedPort(addr), ReservedPort(addr), addr));
         }
     }
     loop {
         let tcp = StdTcpListener::bind(LOOPBACK)?;
         let addr = tcp.local_addr()?;
         match StdUdpSocket::bind(addr) {
-            Ok(udp) => return Ok((tcp, udp, addr)),
+            Ok(_) => return Ok((ReservedPort(addr), ReservedPort(addr), addr)),
             Err(e) if e.kind() == io::ErrorKind::AddrInUse => continue,
             Err(e) => return Err(e),
         }

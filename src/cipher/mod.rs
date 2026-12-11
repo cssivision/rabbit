@@ -12,6 +12,7 @@ use sha1::Sha1;
 
 pub use aead::{udp_open, udp_seal};
 
+pub(crate) use aead::UdpAeadKey;
 use aead::{AwsLcAead, ChaCha20Poly1305, XChaCha20IetfPoly1305};
 use stream::{
     Aes128CfbDec, Aes128CfbEnc, Aes128Ctr, Aes192CfbDec, Aes192CfbEnc, Aes192Ctr, Aes256CfbDec,
@@ -362,10 +363,10 @@ impl Decryptor {
 }
 
 pub(crate) fn derive_blake3_subkey(key: &[u8], salt: &[u8]) -> [u8; 32] {
-    let mut material = Vec::with_capacity(key.len() + salt.len());
-    material.extend_from_slice(key);
-    material.extend_from_slice(salt);
-    blake3::derive_key(AEAD2022_SUBKEY_CONTEXT, &material)
+    let mut hasher = blake3::Hasher::new_derive_key(AEAD2022_SUBKEY_CONTEXT);
+    hasher.update(key);
+    hasher.update(salt);
+    *hasher.finalize().as_bytes()
 }
 
 pub(crate) fn hkdf_sha1(secret: &[u8], salt: &[u8], info: &[u8], out: &mut [u8]) -> io::Result<()> {

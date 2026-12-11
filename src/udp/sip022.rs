@@ -1,5 +1,6 @@
 //! AEAD-2022 (SIP022) UDP packet codec.
 
+use std::collections::HashMap;
 use std::io;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -8,7 +9,7 @@ use aes::{Aes128, Aes256, Block};
 use bytes::{Buf, Bytes};
 
 use crate::addr::Address;
-use crate::cipher::{Key, Method, derive_blake3_subkey, udp_open, udp_seal};
+use crate::cipher::{Key, Method, UdpAeadKey, derive_blake3_subkey};
 
 const CLIENT_TYPE: u8 = 0;
 const SERVER_TYPE: u8 = 1;
@@ -16,6 +17,7 @@ const TIMESTAMP_MAX_DIFF: u64 = 30;
 const AES_HEADER_LEN: usize = 16;
 const CHACHA_NONCE_LEN: usize = 24;
 const TAG_LEN: usize = 16;
+const MAX_CACHED_KEYS: usize = 4096;
 
 pub struct ClientPacket {
     pub client_session_id: u64,
@@ -32,11 +34,41 @@ pub struct ServerPacket {
     pub payload: Bytes,
 }
 
-/// Lock-free SIP022 packet codec with single-slot session subkey cache.
+enum HeaderCipher {
+    Aes128(Box<Aes128>),
+    Aes256(Box<Aes256>),
+}
+
+impl HeaderCipher {
+    fn encrypt(&self, header: &mut Block) {
+        match self {
+            Self::Aes128(cipher) => cipher.encrypt_block(header),
+            Self::Aes256(cipher) => cipher.encrypt_block(header),
+        }
+    }
+
+    fn decrypt(&self, header: &mut Block) {
+        match self {
+            Self::Aes128(cipher) => cipher.decrypt_block(header),
+            Self::Aes256(cipher) => cipher.decrypt_block(header),
+        }
+    }
+}
+
+enum PacketCipher {
+    AesGcm {
+        method: Method,
+        header: HeaderCipher,
+        psk: [u8; 32],
+        key_len: usize,
+        subkeys: HashMap<u64, UdpAeadKey>,
+    },
+    XChaCha(UdpAeadKey),
+}
+
+/// Lock-free SIP022 packet codec with pre-scheduled header/PSK ciphers and per-session subkey cache.
 pub struct Sip022 {
-    method: Method,
-    psk: Vec<u8>,
-    cached_subkey: Option<(u64, [u8; 32])>,
+    cipher: PacketCipher,
 }
 
 impl Sip022 {
@@ -56,11 +88,37 @@ impl Sip022 {
                 ),
             ));
         }
-        Ok(Self {
-            method,
-            psk: psk.to_vec(),
-            cached_subkey: None,
-        })
+        let cipher = match method {
+            Method::Blake3ChaCha20Poly1305 => PacketCipher::XChaCha(UdpAeadKey::new(method, psk)?),
+            Method::Blake3Aes128Gcm => {
+                let mut key = [0u8; 32];
+                key[..16].copy_from_slice(psk);
+                PacketCipher::AesGcm {
+                    method,
+                    header: HeaderCipher::Aes128(Box::new(
+                        Aes128::new_from_slice(psk).map_err(io::Error::other)?,
+                    )),
+                    psk: key,
+                    key_len: 16,
+                    subkeys: HashMap::new(),
+                }
+            }
+            Method::Blake3Aes256Gcm => {
+                let mut key = [0u8; 32];
+                key.copy_from_slice(psk);
+                PacketCipher::AesGcm {
+                    method,
+                    header: HeaderCipher::Aes256(Box::new(
+                        Aes256::new_from_slice(psk).map_err(io::Error::other)?,
+                    )),
+                    psk: key,
+                    key_len: 32,
+                    subkeys: HashMap::new(),
+                }
+            }
+            _ => unreachable!("checked is_aead2022"),
+        };
+        Ok(Self { cipher })
     }
 
     pub fn from_key(key: &Key) -> io::Result<Option<Self>> {
@@ -71,72 +129,24 @@ impl Sip022 {
         }
     }
 
-    fn subkey(&mut self, session_id: u64) -> &[u8] {
-        let key_len = self.method.key_len();
-        if self.cached_subkey.as_ref().map(|(id, _)| *id) != Some(session_id) {
-            let derived = derive_blake3_subkey(&self.psk, &session_id.to_be_bytes());
-            self.cached_subkey = Some((session_id, derived));
-        }
-        &self.cached_subkey.as_ref().expect("populated").1[..key_len]
+    fn is_chacha(&self) -> bool {
+        matches!(self.cipher, PacketCipher::XChaCha(_))
     }
 
-    fn packet_key(&mut self, session_id: u64) -> &[u8] {
-        if self.method.is_chacha2022() {
-            &self.psk
+    fn prefix_len(&self) -> usize {
+        if self.is_chacha() {
+            CHACHA_NONCE_LEN
         } else {
-            self.subkey(session_id)
+            AES_HEADER_LEN
         }
-    }
-
-    fn seal_body(
-        &mut self,
-        session_id: u64,
-        nonce: &[u8],
-        mut body: Vec<u8>,
-    ) -> io::Result<Vec<u8>> {
-        let method = self.method;
-        let key = self.packet_key(session_id);
-        udp_seal(method, key, nonce, &mut body)?;
-        Ok(body)
-    }
-
-    fn open_body(
-        &mut self,
-        session_id: u64,
-        nonce: &[u8],
-        mut body: Vec<u8>,
-    ) -> io::Result<Vec<u8>> {
-        if body.len() < TAG_LEN {
-            return Err(io::Error::new(
-                io::ErrorKind::UnexpectedEof,
-                "packet shorter than AEAD tag",
-            ));
-        }
-        let method = self.method;
-        let key = self.packet_key(session_id);
-        udp_open(method, key, nonce, &mut body)?;
-        Ok(body)
     }
 
     pub fn open_client(&mut self, packet: &[u8]) -> io::Result<ClientPacket> {
         let (session_id, packet_id, mut plaintext) = self.open_envelope(packet)?;
-        if self.method.is_chacha2022() {
-            let body_sid = plaintext.try_get_u64()?;
-            let body_pid = plaintext.try_get_u64()?;
-            if body_sid != session_id || body_pid != packet_id {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "session id or packet id mismatch in packet header",
-                ));
-            }
+        if self.is_chacha() {
+            check_chacha_header(&mut plaintext, session_id, packet_id)?;
         }
-        let socket_type = plaintext.try_get_u8()?;
-        if socket_type != CLIENT_TYPE {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("invalid socket type {socket_type:#x}, expecting {CLIENT_TYPE:#x}"),
-            ));
-        }
+        check_socket_type(plaintext.try_get_u8()?, CLIENT_TYPE)?;
         check_timestamp(plaintext.try_get_u64()?)?;
         skip_padding(&mut plaintext)?;
         let (consumed, target) = Address::decode(&plaintext)?;
@@ -152,23 +162,10 @@ impl Sip022 {
 
     pub fn open_server(&mut self, packet: &[u8]) -> io::Result<ServerPacket> {
         let (session_id, packet_id, mut plaintext) = self.open_envelope(packet)?;
-        if self.method.is_chacha2022() {
-            let body_sid = plaintext.try_get_u64()?;
-            let body_pid = plaintext.try_get_u64()?;
-            if body_sid != session_id || body_pid != packet_id {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "session id or packet id mismatch in packet header",
-                ));
-            }
+        if self.is_chacha() {
+            check_chacha_header(&mut plaintext, session_id, packet_id)?;
         }
-        let socket_type = plaintext.try_get_u8()?;
-        if socket_type != SERVER_TYPE {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("invalid socket type {socket_type:#x}, expecting {SERVER_TYPE:#x}"),
-            ));
-        }
+        check_socket_type(plaintext.try_get_u8()?, SERVER_TYPE)?;
         check_timestamp(plaintext.try_get_u64()?)?;
         let client_session_id = plaintext.try_get_u64()?;
         skip_padding(&mut plaintext)?;
@@ -191,17 +188,17 @@ impl Sip022 {
         target: &Address,
         payload: &[u8],
     ) -> io::Result<Bytes> {
-        let mut body = Vec::with_capacity(64 + payload.len());
-        if self.method.is_chacha2022() {
-            body.extend_from_slice(&client_session_id.to_be_bytes());
-            body.extend_from_slice(&packet_id.to_be_bytes());
+        let mut packet = self.begin_packet(payload.len());
+        if self.is_chacha() {
+            packet.extend_from_slice(&client_session_id.to_be_bytes());
+            packet.extend_from_slice(&packet_id.to_be_bytes());
         }
-        body.push(CLIENT_TYPE);
-        body.extend_from_slice(&now().to_be_bytes());
-        body.extend_from_slice(&0u16.to_be_bytes());
-        target.encode(&mut body);
-        body.extend_from_slice(payload);
-        self.seal_envelope(client_session_id, packet_id, body)
+        packet.push(CLIENT_TYPE);
+        packet.extend_from_slice(&now().to_be_bytes());
+        packet.extend_from_slice(&0u16.to_be_bytes());
+        target.encode(&mut packet);
+        packet.extend_from_slice(payload);
+        self.finish_packet(client_session_id, packet_id, packet)
     }
 
     pub fn seal_server(
@@ -212,115 +209,151 @@ impl Sip022 {
         source: &Address,
         payload: &[u8],
     ) -> io::Result<Bytes> {
-        let mut body = Vec::with_capacity(64 + payload.len());
-        if self.method.is_chacha2022() {
-            body.extend_from_slice(&server_session_id.to_be_bytes());
-            body.extend_from_slice(&packet_id.to_be_bytes());
+        let mut packet = self.begin_packet(payload.len());
+        if self.is_chacha() {
+            packet.extend_from_slice(&server_session_id.to_be_bytes());
+            packet.extend_from_slice(&packet_id.to_be_bytes());
         }
-        body.push(SERVER_TYPE);
-        body.extend_from_slice(&now().to_be_bytes());
-        body.extend_from_slice(&client_session_id.to_be_bytes());
-        body.extend_from_slice(&0u16.to_be_bytes());
-        source.encode(&mut body);
-        body.extend_from_slice(payload);
-        self.seal_envelope(server_session_id, packet_id, body)
+        packet.push(SERVER_TYPE);
+        packet.extend_from_slice(&now().to_be_bytes());
+        packet.extend_from_slice(&client_session_id.to_be_bytes());
+        packet.extend_from_slice(&0u16.to_be_bytes());
+        source.encode(&mut packet);
+        packet.extend_from_slice(payload);
+        self.finish_packet(server_session_id, packet_id, packet)
     }
 
-    fn seal_envelope(
+    fn begin_packet(&self, payload_len: usize) -> Vec<u8> {
+        let prefix_len = self.prefix_len();
+        let mut packet = Vec::with_capacity(prefix_len + 64 + payload_len + TAG_LEN);
+        packet.resize(prefix_len, 0);
+        packet
+    }
+
+    fn finish_packet(
         &mut self,
         session_id: u64,
         packet_id: u64,
-        body: Vec<u8>,
+        mut packet: Vec<u8>,
     ) -> io::Result<Bytes> {
-        if self.method.is_chacha2022() {
-            let mut nonce = vec![0u8; CHACHA_NONCE_LEN];
-            rand::fill(&mut nonce[..]);
-            let sealed = self.seal_body(session_id, &nonce, body)?;
-            let mut packet = nonce;
-            packet.extend_from_slice(&sealed);
-            return Ok(Bytes::from(packet));
+        packet.resize(packet.len() + TAG_LEN, 0);
+        match &mut self.cipher {
+            PacketCipher::XChaCha(key) => {
+                rand::fill(&mut packet[..CHACHA_NONCE_LEN]);
+                let (nonce, body) = packet.split_at_mut(CHACHA_NONCE_LEN);
+                key.seal_in_place(nonce, body)?;
+            }
+            PacketCipher::AesGcm {
+                method,
+                header,
+                psk,
+                key_len,
+                subkeys,
+            } => {
+                let mut block = Block::default();
+                block[..8].copy_from_slice(&session_id.to_be_bytes());
+                block[8..].copy_from_slice(&packet_id.to_be_bytes());
+                let mut nonce = [0u8; 12];
+                nonce.copy_from_slice(&block[4..16]);
+                header.encrypt(&mut block);
+                packet[..AES_HEADER_LEN].copy_from_slice(&block);
+
+                if !subkeys.contains_key(&session_id) {
+                    if subkeys.len() >= MAX_CACHED_KEYS {
+                        subkeys.clear();
+                    }
+                    let derived = derive_blake3_subkey(&psk[..*key_len], &session_id.to_be_bytes());
+                    subkeys.insert(session_id, UdpAeadKey::new(*method, &derived[..*key_len])?);
+                }
+                subkeys[&session_id].seal_in_place(&nonce, &mut packet[AES_HEADER_LEN..])?;
+            }
         }
-
-        let mut header = Block::default();
-        header[..8].copy_from_slice(&session_id.to_be_bytes());
-        header[8..].copy_from_slice(&packet_id.to_be_bytes());
-        let mut nonce = [0u8; 12];
-        nonce.copy_from_slice(&header[4..16]);
-        self.encrypt_header(&mut header)?;
-        let sealed = self.seal_body(session_id, &nonce, body)?;
-
-        let mut packet = Vec::with_capacity(AES_HEADER_LEN + sealed.len());
-        packet.extend_from_slice(&header);
-        packet.extend_from_slice(&sealed);
         Ok(Bytes::from(packet))
     }
 
-    fn encrypt_header(&self, header: &mut Block) -> io::Result<()> {
-        match self.method {
-            Method::Blake3Aes128Gcm => {
-                let cipher = Aes128::new_from_slice(&self.psk).map_err(io::Error::other)?;
-                cipher.encrypt_block(header);
-            }
-            _ => {
-                let cipher = Aes256::new_from_slice(&self.psk).map_err(io::Error::other)?;
-                cipher.encrypt_block(header);
-            }
-        }
-        Ok(())
-    }
-
-    fn decrypt_header(&self, header: &mut Block) -> io::Result<()> {
-        match self.method {
-            Method::Blake3Aes128Gcm => {
-                let cipher = Aes128::new_from_slice(&self.psk).map_err(io::Error::other)?;
-                cipher.decrypt_block(header);
-            }
-            _ => {
-                let cipher = Aes256::new_from_slice(&self.psk).map_err(io::Error::other)?;
-                cipher.decrypt_block(header);
-            }
-        }
-        Ok(())
-    }
-
     fn open_envelope(&mut self, packet: &[u8]) -> io::Result<(u64, u64, Bytes)> {
-        if self.method.is_chacha2022() {
-            if packet.len() < CHACHA_NONCE_LEN + 16 + TAG_LEN {
-                return Err(io::Error::new(
-                    io::ErrorKind::UnexpectedEof,
-                    "packet too short",
-                ));
+        match &mut self.cipher {
+            PacketCipher::XChaCha(key) => {
+                if packet.len() < CHACHA_NONCE_LEN + 16 + TAG_LEN {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "packet too short",
+                    ));
+                }
+                let mut body = packet[CHACHA_NONCE_LEN..].to_vec();
+                let plain_len = key.open_in_place(&packet[..CHACHA_NONCE_LEN], &mut body)?;
+                body.truncate(plain_len);
+                if body.len() < 16 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "packet too short",
+                    ));
+                }
+                let session_id = u64::from_be_bytes(body[..8].try_into().unwrap());
+                let packet_id = u64::from_be_bytes(body[8..16].try_into().unwrap());
+                Ok((session_id, packet_id, Bytes::from(body)))
             }
-            let nonce = &packet[..CHACHA_NONCE_LEN];
-            let body = self.open_body(0, nonce, packet[CHACHA_NONCE_LEN..].to_vec())?;
-            if body.len() < 16 {
-                return Err(io::Error::new(
-                    io::ErrorKind::UnexpectedEof,
-                    "packet too short",
-                ));
+            PacketCipher::AesGcm {
+                method,
+                header,
+                psk,
+                key_len,
+                subkeys,
+            } => {
+                if packet.len() < AES_HEADER_LEN + 16 + TAG_LEN {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "packet too short",
+                    ));
+                }
+                let mut block = Block::default();
+                block.copy_from_slice(&packet[..AES_HEADER_LEN]);
+                header.decrypt(&mut block);
+                let session_id = u64::from_be_bytes(block[..8].try_into().unwrap());
+                let packet_id = u64::from_be_bytes(block[8..16].try_into().unwrap());
+                let mut nonce = [0u8; 12];
+                nonce.copy_from_slice(&block[4..16]);
+
+                let mut body = packet[AES_HEADER_LEN..].to_vec();
+                let plain_len = if let Some(key) = subkeys.get(&session_id) {
+                    key.open_in_place(&nonce, &mut body)?
+                } else {
+                    let derived = derive_blake3_subkey(&psk[..*key_len], &session_id.to_be_bytes());
+                    let key = UdpAeadKey::new(*method, &derived[..*key_len])?;
+                    let plain_len = key.open_in_place(&nonce, &mut body)?;
+                    if subkeys.len() >= MAX_CACHED_KEYS {
+                        subkeys.clear();
+                    }
+                    subkeys.insert(session_id, key);
+                    plain_len
+                };
+                body.truncate(plain_len);
+                Ok((session_id, packet_id, Bytes::from(body)))
             }
-            let session_id = u64::from_be_bytes(body[..8].try_into().unwrap());
-            let packet_id = u64::from_be_bytes(body[8..16].try_into().unwrap());
-            return Ok((session_id, packet_id, Bytes::from(body)));
         }
-
-        if packet.len() < AES_HEADER_LEN + 16 + TAG_LEN {
-            return Err(io::Error::new(
-                io::ErrorKind::UnexpectedEof,
-                "packet too short",
-            ));
-        }
-        let mut header = Block::default();
-        header.copy_from_slice(&packet[..AES_HEADER_LEN]);
-        self.decrypt_header(&mut header)?;
-        let session_id = u64::from_be_bytes(header[..8].try_into().unwrap());
-        let packet_id = u64::from_be_bytes(header[8..16].try_into().unwrap());
-        let mut nonce = [0u8; 12];
-        nonce.copy_from_slice(&header[4..16]);
-
-        let body = self.open_body(session_id, &nonce, packet[AES_HEADER_LEN..].to_vec())?;
-        Ok((session_id, packet_id, Bytes::from(body)))
     }
+}
+
+fn check_chacha_header(plaintext: &mut Bytes, session_id: u64, packet_id: u64) -> io::Result<()> {
+    let body_sid = plaintext.try_get_u64()?;
+    let body_pid = plaintext.try_get_u64()?;
+    if body_sid != session_id || body_pid != packet_id {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "session id or packet id mismatch in packet header",
+        ));
+    }
+    Ok(())
+}
+
+fn check_socket_type(actual: u8, expected: u8) -> io::Result<()> {
+    if actual != expected {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("invalid socket type {actual:#x}, expecting {expected:#x}"),
+        ));
+    }
+    Ok(())
 }
 
 fn now() -> u64 {
@@ -360,22 +393,34 @@ mod tests {
     const PSK16: [u8; 16] = [0x11; 16];
     const PSK32: [u8; 32] = [0x22; 32];
 
-    #[test]
-    fn subkey_cache_returns_same_bytes_and_handles_switches() {
-        let mut codec = Sip022::new(Method::Blake3Aes128Gcm, &PSK16).unwrap();
-        let first = codec.subkey(0x0102_0304_0506_0708).to_vec();
-        let expected = &derive_blake3_subkey(&PSK16, &0x0102_0304_0506_0708u64.to_be_bytes())[..16];
-        assert_eq!(first, expected);
-        assert_eq!(codec.subkey(0x0102_0304_0506_0708), first.as_slice());
+    fn cached_len(codec: &Sip022) -> usize {
+        match &codec.cipher {
+            PacketCipher::AesGcm { subkeys, .. } => subkeys.len(),
+            PacketCipher::XChaCha(_) => 0,
+        }
+    }
 
-        let other = codec.subkey(2).to_vec();
-        assert_ne!(first, other);
-        assert_eq!(codec.subkey(0x0102_0304_0506_0708), first.as_slice());
+    #[test]
+    fn subkey_cache_retains_sessions_and_ignores_corrupt_packets() {
+        let mut client = Sip022::new(Method::Blake3Aes128Gcm, &PSK16).unwrap();
+        let mut server = Sip022::new(Method::Blake3Aes128Gcm, &PSK16).unwrap();
+        let target = Address::from_host_port("127.0.0.1", 8080).unwrap();
+
+        let p1 = client.seal_client(0x1001, 1, &target, b"one").unwrap();
+        let p2 = client.seal_client(0x2002, 1, &target, b"two").unwrap();
+        assert_eq!(server.open_client(&p1).unwrap().payload, &b"one"[..]);
+        assert_eq!(server.open_client(&p2).unwrap().payload, &b"two"[..]);
+        assert_eq!(cached_len(&server), 2);
+
+        let mut bad = p1.to_vec();
+        bad[0] ^= 0xff;
+        assert!(server.open_client(&bad).is_err());
+        assert_eq!(cached_len(&server), 2);
     }
 
     #[test]
     fn packet_round_trip_after_session_switch() {
-        let mut codec = Sip022::new(Method::Blake3Aes128Gcm, &PSK16).unwrap();
+        let mut codec = Sip022::new(Method::Blake3Aes256Gcm, &PSK32).unwrap();
         let warm_addr = Address::from_host_port("127.0.0.1", 1).unwrap();
         let warm = codec.seal_client(0xaaa, 1, &warm_addr, b"other").unwrap();
         let _ = codec.open_client(&warm).unwrap();
@@ -386,6 +431,7 @@ mod tests {
         assert_eq!(decoded.client_session_id, 0xbbb);
         assert_eq!(decoded.target, target);
         assert_eq!(&decoded.payload[..], b"payload");
+        assert_eq!(cached_len(&codec), 2);
     }
 
     #[test]
@@ -399,6 +445,6 @@ mod tests {
         assert_eq!(decoded.client_session_id, 0x1234);
         assert_eq!(decoded.source, source);
         assert_eq!(&decoded.payload[..], b"reply");
-        assert!(codec.cached_subkey.is_none());
+        assert_eq!(cached_len(&codec), 0);
     }
 }

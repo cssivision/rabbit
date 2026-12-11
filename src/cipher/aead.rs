@@ -1,6 +1,6 @@
 use std::io;
 
-use aes_gcm::aead::{AeadInOut, Buffer, KeyInit, Tag, inout::InOutBuf};
+use aes_gcm::aead::{AeadInOut, KeyInit, Tag, inout::InOutBuf};
 use aws_lc_rs::aead::{Aad, Algorithm, LessSafeKey, Nonce as RawNonce, UnboundKey};
 use chacha20::ChaCha20Legacy;
 use cipher::{array::Array, consts::U8};
@@ -42,10 +42,10 @@ impl AwsLcAead {
     }
 
     fn new_legacy(algorithm: &'static Algorithm, key: &[u8], salt: &[u8], dir: Direction) -> Self {
-        let mut subkey = vec![0u8; key.len()];
-        hkdf_sha1(key, salt, AEAD_SUBKEY_INFO, &mut subkey)
-            .expect("HKDF-SHA1 key derivation failed");
-        Self::new(algorithm, &subkey, dir)
+        let mut subkey = [0u8; 32];
+        let subkey = &mut subkey[..key.len()];
+        hkdf_sha1(key, salt, AEAD_SUBKEY_INFO, subkey).expect("HKDF-SHA1 key derivation failed");
+        Self::new(algorithm, subkey, dir)
     }
 
     pub(super) fn new_blake3_enc(
@@ -119,10 +119,10 @@ impl ChaCha20Poly1305 {
     }
 
     fn new(key: &[u8], salt: &[u8], dir: Direction) -> Self {
-        let mut subkey = vec![0u8; key.len()];
-        hkdf_sha1(key, salt, AEAD_SUBKEY_INFO, &mut subkey)
-            .expect("HKDF-SHA1 key derivation failed");
-        let key = chacha20poly1305::Key::try_from(subkey.as_slice()).expect("invalid key length");
+        let mut subkey = [0u8; 32];
+        let subkey = &mut subkey[..key.len()];
+        hkdf_sha1(key, salt, AEAD_SUBKEY_INFO, subkey).expect("HKDF-SHA1 key derivation failed");
+        let key = chacha20poly1305::Key::try_from(&*subkey).expect("invalid key length");
         Self {
             inner: chacha20poly1305::ChaChaPoly1305::<ChaCha20Legacy, U8>::new(&key),
             nonce: [0u8; 8],
@@ -157,10 +157,10 @@ impl XChaCha20IetfPoly1305 {
     }
 
     fn new(key: &[u8], salt: &[u8], dir: Direction) -> Self {
-        let mut subkey = vec![0u8; key.len()];
-        hkdf_sha1(key, salt, AEAD_SUBKEY_INFO, &mut subkey)
-            .expect("HKDF-SHA1 key derivation failed");
-        let key = chacha20poly1305::Key::try_from(subkey.as_slice()).expect("invalid key length");
+        let mut subkey = [0u8; 32];
+        let subkey = &mut subkey[..key.len()];
+        hkdf_sha1(key, salt, AEAD_SUBKEY_INFO, subkey).expect("HKDF-SHA1 key derivation failed");
+        let key = chacha20poly1305::Key::try_from(&*subkey).expect("invalid key length");
         Self {
             inner: chacha20poly1305::XChaCha20Poly1305::new(&key),
             nonce: [0u8; 24],
@@ -214,93 +214,124 @@ fn apply_rustcrypto_aead<A: AeadInOut>(
     Ok(())
 }
 
+/// Pre-scheduled AEAD key for per-packet SIP022 UDP sealing and opening.
+pub(crate) enum UdpAeadKey {
+    AwsLc(LessSafeKey),
+    XChaCha(chacha20poly1305::XChaCha20Poly1305),
+}
+
+impl UdpAeadKey {
+    pub(crate) fn new(method: Method, key: &[u8]) -> io::Result<Self> {
+        match method {
+            Method::Blake3Aes128Gcm => Self::aws_lc(&aws_lc_rs::aead::AES_128_GCM, key),
+            Method::Blake3Aes256Gcm => Self::aws_lc(&aws_lc_rs::aead::AES_256_GCM, key),
+            Method::Blake3ChaCha20Poly1305 => {
+                let cipher = chacha20poly1305::XChaCha20Poly1305::new_from_slice(key)
+                    .map_err(|e| io::Error::other(e.to_string()))?;
+                Ok(Self::XChaCha(cipher))
+            }
+            _ => Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("{method:?} is not a 2022 AEAD method"),
+            )),
+        }
+    }
+
+    fn aws_lc(algorithm: &'static Algorithm, key: &[u8]) -> io::Result<Self> {
+        let key = UnboundKey::new(algorithm, key)
+            .map_err(|e| io::Error::other(format!("invalid AEAD key length: {e:?}")))?;
+        Ok(Self::AwsLc(LessSafeKey::new(key)))
+    }
+
+    /// Encrypt `data[..data.len() - 16]` in place and write the 16-byte tag into the trailing bytes.
+    pub(crate) fn seal_in_place(&self, nonce: &[u8], data: &mut [u8]) -> io::Result<()> {
+        if data.len() < TAG_LEN {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "buffer too small for AEAD tag",
+            ));
+        }
+        let (plaintext, tag_space) = data.split_at_mut(data.len() - TAG_LEN);
+        match self {
+            Self::AwsLc(key) => {
+                let nonce = RawNonce::try_assume_unique_for_key(nonce)
+                    .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid nonce"))?;
+                let tag = key
+                    .seal_in_place_separate_tag(nonce, Aad::empty(), plaintext)
+                    .map_err(|e| io::Error::other(format!("AEAD encryption failed: {e:?}")))?;
+                tag_space.copy_from_slice(tag.as_ref());
+            }
+            Self::XChaCha(cipher) => {
+                let nonce = chacha20poly1305::XNonce::try_from(nonce)
+                    .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid nonce"))?;
+                let tag = cipher
+                    .encrypt_inout_detached(&nonce, &[], InOutBuf::from(plaintext))
+                    .map_err(|e| io::Error::other(format!("AEAD encryption failed: {e}")))?;
+                tag_space.copy_from_slice(&tag);
+            }
+        }
+        Ok(())
+    }
+
+    /// Decrypt and authenticate `data` in place, returning the plaintext length (`data.len() - 16`).
+    pub(crate) fn open_in_place(&self, nonce: &[u8], data: &mut [u8]) -> io::Result<usize> {
+        if data.len() < TAG_LEN {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "packet shorter than AEAD tag",
+            ));
+        }
+        match self {
+            Self::AwsLc(key) => {
+                let nonce = RawNonce::try_assume_unique_for_key(nonce)
+                    .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid nonce"))?;
+                let plaintext = key.open_in_place(nonce, Aad::empty(), data).map_err(|e| {
+                    io::Error::other(format!(
+                        "AEAD decryption failed (authentication failed): {e:?}"
+                    ))
+                })?;
+                Ok(plaintext.len())
+            }
+            Self::XChaCha(cipher) => {
+                let nonce = chacha20poly1305::XNonce::try_from(nonce)
+                    .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid nonce"))?;
+                let (body, tag_bytes) = data.split_at_mut(data.len() - TAG_LEN);
+                let body_len = body.len();
+                let tag = Tag::<chacha20poly1305::XChaCha20Poly1305>::try_from(&*tag_bytes)
+                    .map_err(|_| {
+                        io::Error::new(io::ErrorKind::InvalidData, "AEAD tag length mismatch")
+                    })?;
+                cipher
+                    .decrypt_inout_detached(&nonce, &[], InOutBuf::from(body), &tag)
+                    .map_err(|e| {
+                        io::Error::other(format!(
+                            "AEAD decryption failed (authentication failed): {e}"
+                        ))
+                    })?;
+                Ok(body_len)
+            }
+        }
+    }
+}
+
 /// Seal `buffer` in place with the per-packet AEAD of a SIP022 method, appending the 16-byte tag.
 pub fn udp_seal(method: Method, key: &[u8], nonce: &[u8], buffer: &mut Vec<u8>) -> io::Result<()> {
-    match method {
-        Method::Blake3Aes128Gcm => aead_seal(&aws_lc_rs::aead::AES_128_GCM, key, nonce, buffer),
-        Method::Blake3Aes256Gcm => aead_seal(&aws_lc_rs::aead::AES_256_GCM, key, nonce, buffer),
-        Method::Blake3ChaCha20Poly1305 => xchacha_seal(key, nonce, buffer),
-        _ => Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!("{method:?} is not a 2022 AEAD method"),
-        )),
+    let aead = UdpAeadKey::new(method, key)?;
+    let end = buffer.len();
+    buffer.resize(end + TAG_LEN, 0);
+    if let Err(e) = aead.seal_in_place(nonce, buffer) {
+        buffer.truncate(end);
+        return Err(e);
     }
+    Ok(())
 }
 
 /// Open `buffer` in place with the per-packet AEAD of a SIP022 method, stripping the 16-byte tag.
 pub fn udp_open(method: Method, key: &[u8], nonce: &[u8], buffer: &mut Vec<u8>) -> io::Result<()> {
-    match method {
-        Method::Blake3Aes128Gcm => aead_open(&aws_lc_rs::aead::AES_128_GCM, key, nonce, buffer),
-        Method::Blake3Aes256Gcm => aead_open(&aws_lc_rs::aead::AES_256_GCM, key, nonce, buffer),
-        Method::Blake3ChaCha20Poly1305 => xchacha_open(key, nonce, buffer),
-        _ => Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!("{method:?} is not a 2022 AEAD method"),
-        )),
-    }
-}
-
-fn aead_seal(
-    algorithm: &'static Algorithm,
-    key: &[u8],
-    nonce: &[u8],
-    buffer: &mut Vec<u8>,
-) -> io::Result<()> {
-    let key = UnboundKey::new(algorithm, key)
-        .map_err(|e| io::Error::other(format!("invalid AEAD key length: {e:?}")))?;
-    let nonce = RawNonce::try_assume_unique_for_key(nonce)
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid nonce"))?;
-    let tag = LessSafeKey::new(key)
-        .seal_in_place_separate_tag(nonce, Aad::empty(), buffer.as_mut_slice())
-        .map_err(|e| io::Error::other(format!("AEAD encryption failed: {e:?}")))?;
-    buffer.extend_from_slice(tag.as_ref());
-    Ok(())
-}
-
-fn aead_open(
-    algorithm: &'static Algorithm,
-    key: &[u8],
-    nonce: &[u8],
-    buffer: &mut Vec<u8>,
-) -> io::Result<()> {
-    let key = UnboundKey::new(algorithm, key)
-        .map_err(|e| io::Error::other(format!("invalid AEAD key length: {e:?}")))?;
-    let nonce = RawNonce::try_assume_unique_for_key(nonce)
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid nonce"))?;
-    let plaintext_len = LessSafeKey::new(key)
-        .open_in_place(nonce, Aad::empty(), buffer.as_mut_slice())
-        .map_err(|e| {
-            io::Error::other(format!(
-                "AEAD decryption failed (authentication failed): {e:?}"
-            ))
-        })?
-        .len();
+    let aead = UdpAeadKey::new(method, key)?;
+    let plaintext_len = aead.open_in_place(nonce, buffer)?;
     buffer.truncate(plaintext_len);
     Ok(())
-}
-
-fn xchacha_seal(key: &[u8], nonce: &[u8], buffer: &mut Vec<u8>) -> io::Result<()> {
-    let cipher = chacha20poly1305::XChaCha20Poly1305::new_from_slice(key)
-        .map_err(|e| io::Error::other(e.to_string()))?;
-    let nonce = chacha20poly1305::XNonce::try_from(nonce)
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid nonce"))?;
-    cipher
-        .encrypt_in_place(&nonce, &[], buffer as &mut dyn Buffer)
-        .map_err(|e| io::Error::other(format!("AEAD encryption failed: {e}")))
-}
-
-fn xchacha_open(key: &[u8], nonce: &[u8], buffer: &mut Vec<u8>) -> io::Result<()> {
-    let cipher = chacha20poly1305::XChaCha20Poly1305::new_from_slice(key)
-        .map_err(|e| io::Error::other(e.to_string()))?;
-    let nonce = chacha20poly1305::XNonce::try_from(nonce)
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid nonce"))?;
-    cipher
-        .decrypt_in_place(&nonce, &[], buffer as &mut dyn Buffer)
-        .map_err(|e| {
-            io::Error::other(format!(
-                "AEAD decryption failed (authentication failed): {e}"
-            ))
-        })
 }
 
 fn increment_nonce(nonce: &mut [u8]) {

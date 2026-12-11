@@ -2,13 +2,10 @@ pub mod legacy;
 pub(crate) mod server;
 pub mod sip022;
 
-use std::time::Duration;
-
 pub(crate) use server::serve;
 
 pub(crate) const MAX_PAYLOAD: usize = 65_507;
 pub(crate) const RECV_SIZE: usize = 65_536;
-pub(crate) const IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 
 const BLOCK_BIT_LOG: u32 = 6;
 const RING_BLOCKS: u64 = 128;
