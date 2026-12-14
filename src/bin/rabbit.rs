@@ -28,7 +28,7 @@ fn main() -> io::Result<()> {
 
         for client in clients {
             awak::spawn(async move {
-                if let Err(err) = client.listen().await {
+                if let Err(err) = client.serve().await {
                     log::error!("client fail: {:?}", err);
                 }
             })

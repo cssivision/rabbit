@@ -54,7 +54,7 @@ impl Client {
         })
     }
 
-    pub(crate) async fn listen(self) -> io::Result<()> {
+    pub(crate) async fn serve(self) -> io::Result<()> {
         let listener = Listener::bind(&self.local_addr)?;
         log::info!("listening for SOCKS5 and HTTP on {:?}", self.local_addr);
         loop {

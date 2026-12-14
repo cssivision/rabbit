@@ -13,7 +13,7 @@ impl Client {
         })
     }
 
-    pub async fn listen(self) -> io::Result<()> {
-        self.inner.listen().await
+    pub async fn serve(self) -> io::Result<()> {
+        self.inner.serve().await
     }
 }

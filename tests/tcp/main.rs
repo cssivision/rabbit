@@ -126,7 +126,7 @@ fn concurrent_multi_stream_bulk_relay() {
         });
         let proxy = pin!(async {
             drop(local_port);
-            client.listen().await
+            client.serve().await
         });
         let services = select(relay, proxy);
 
@@ -212,11 +212,11 @@ fn domain_target_and_wrong_key_rejection() {
         });
         let good_fut = pin!(async {
             drop(good_client_port);
-            good_client.listen().await
+            good_client.serve().await
         });
         let bad_fut = pin!(async {
             drop(bad_client_port);
-            bad_client.listen().await
+            bad_client.serve().await
         });
         let services = select(relay, select(good_fut, bad_fut));
 
@@ -338,7 +338,7 @@ fn unix_domain_socket_listener_relays_traffic() {
 
             drop(server_port);
             let server_fut = pin!(server.serve());
-            let client_fut = pin!(client.listen());
+            let client_fut = pin!(client.serve());
             let services = select(server_fut, client_fut);
 
             let round_trip = async {
@@ -456,7 +456,7 @@ async fn run_relay(
     });
     let proxy = pin!(async {
         drop(local_port);
-        client.listen().await
+        client.serve().await
     });
     let services = select(relay, proxy);
 
