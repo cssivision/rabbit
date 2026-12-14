@@ -1,5 +1,4 @@
 use std::io;
-use std::net::SocketAddr;
 use std::time::Duration;
 
 use awak::net::TcpStream;
@@ -7,13 +6,10 @@ use awak::time::timeout;
 use futures_util::{AsyncRead, AsyncWrite};
 
 use super::{CryptoStream, read_target_header, relay};
-use crate::addr::Address;
 use crate::cipher::Key;
 use crate::config::Addr;
 use crate::net::Listener;
-use crate::resolver::resolve;
 
-const RESOLVE_TIMEOUT: Duration = Duration::from_secs(1);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(1);
 
 pub(crate) async fn serve(local_addr: Addr, key: Key) -> io::Result<()> {
@@ -42,16 +38,7 @@ where
     let target = read_target_header(&mut stream, method.is_aead2022()).await?;
     log::debug!("proxy to address: {}", target);
 
-    let addr = match &target {
-        Address::Socket(addr) => *addr,
-        Address::Domain(host, port) => {
-            let ip = timeout(RESOLVE_TIMEOUT, resolve(host))
-                .await
-                .map_err(|e| io::Error::other(format!("resolve timeout: {e:?}")))?
-                .map_err(|e| io::Error::other(format!("resolve fail: {e:?}")))?;
-            SocketAddr::new(ip, *port)
-        }
-    };
+    let addr = target.resolve().await?;
     log::debug!("resolved target {} -> {}", target, addr);
 
     let mut upstream = timeout(CONNECT_TIMEOUT, TcpStream::connect(addr))

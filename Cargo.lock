@@ -908,6 +908,7 @@ version = "0.10.0"
 dependencies = [
  "aes",
  "aes-gcm",
+ "async-task",
  "awak",
  "aws-lc-rs",
  "base64",

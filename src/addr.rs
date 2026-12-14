@@ -2,13 +2,17 @@ use std::fmt;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::str::FromStr;
+use std::time::Duration;
 
+use awak::time::timeout;
 use bytes::BufMut;
 use futures_util::{AsyncRead, AsyncReadExt};
 
 pub const ATYP_IPV4: u8 = 1;
 pub const ATYP_DOMAIN: u8 = 3;
 pub const ATYP_IPV6: u8 = 4;
+
+const RESOLVE_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// Shadowsocks / SOCKS5 target address (`[atyp][addr][port]`).
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -35,6 +39,20 @@ impl Address {
         match self {
             Self::Socket(addr) => addr.port(),
             Self::Domain(_, port) => *port,
+        }
+    }
+
+    pub async fn resolve(&self) -> io::Result<SocketAddr> {
+        match self {
+            Self::Socket(addr) => Ok(*addr),
+            Self::Domain(host, port) => {
+                let ip = timeout(RESOLVE_TIMEOUT, crate::resolver::resolve(host))
+                    .await
+                    .map_err(|_| {
+                        io::Error::new(io::ErrorKind::TimedOut, format!("resolve {self} timeout"))
+                    })??;
+                Ok(SocketAddr::new(ip, *port))
+            }
         }
     }
 
