@@ -464,7 +464,7 @@ fn main() -> io::Result<()> {
             let method = methods[(order + run / 2) % methods.len()];
             let label = method_name(method);
             let proc = RabbitProc::start_tcp(method, workers)?;
-            let proxy_addr = proc.client_addr.expect("TCP client addr");
+            let proxy_addr = proc.client_addr;
             let _ = warm_echo(proxy_addr, upstream.addr, frontend)?;
 
             for (count, dir) in [

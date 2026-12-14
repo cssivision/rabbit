@@ -1,5 +1,6 @@
 use std::io;
 
+use awak::net::TcpStream;
 use bytes::Bytes;
 use http_body_util::{Either, Full};
 use hyper::body::Incoming;
@@ -11,11 +12,10 @@ use hyper::{Method, Request, Response, StatusCode};
 use hyper_rt::{HyperIo, HyperTimer};
 
 use super::client::Dialer;
-use super::{COPY_BUFFER_SIZE, relay};
+use super::{COPY_BUFFER_SIZE, tunnel};
 use crate::addr::Address;
-use crate::net::Stream;
 
-pub(crate) async fn serve(socket: Stream, dialer: Dialer) -> io::Result<()> {
+pub(super) async fn serve(socket: TcpStream, dialer: Dialer) -> io::Result<()> {
     let proxy = HttpProxy { dialer };
     let service = service_fn(|req| proxy.handle_request(req));
 
@@ -66,7 +66,7 @@ impl HttpProxy {
                 Ok(upgraded) => {
                     let mut client = HyperIo::new(upgraded);
                     let mut upstream = upstream;
-                    if let Err(e) = relay(&mut client, &mut upstream, COPY_BUFFER_SIZE).await {
+                    if let Err(e) = tunnel(&mut client, &mut upstream, COPY_BUFFER_SIZE).await {
                         log::debug!("CONNECT tunnel closed: {}", e);
                     }
                 }

@@ -99,18 +99,18 @@ impl StreamType {
 }
 
 /// Lock-free async stream wrapper providing transparent Shadowsocks encryption and decryption.
-pub(crate) struct CryptoStream<S> {
+pub(super) struct CryptoStream<S> {
     stream: S,
     reader: Reader,
     writer: Writer,
 }
 
 impl<S> CryptoStream<S> {
-    pub(crate) fn client(key: Key, stream: S) -> Self {
+    pub(super) fn client(key: Key, stream: S) -> Self {
         Self::new(key, stream, StreamType::Response, StreamType::Request)
     }
 
-    pub(crate) fn server(key: Key, stream: S) -> Self {
+    pub(super) fn server(key: Key, stream: S) -> Self {
         Self::new(key, stream, StreamType::Request, StreamType::Response)
     }
 

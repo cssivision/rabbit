@@ -8,7 +8,7 @@ use crate::addr::Address;
 use crate::cipher::Key;
 
 /// Seal a single UDP datagram with a fresh random seed (`seed | address | payload [| tag]`).
-pub fn seal(key: &Key, target: &Address, payload: &[u8]) -> io::Result<Bytes> {
+pub(super) fn seal(key: &Key, target: &Address, payload: &[u8]) -> io::Result<Bytes> {
     let mut enc = key.encryptor();
     let seed_len = enc.seed().len();
     let tag_len = key.method().tag_len();
@@ -26,7 +26,7 @@ pub fn seal(key: &Key, target: &Address, payload: &[u8]) -> io::Result<Bytes> {
 }
 
 /// Open a single UDP datagram, verifying its tag (if AEAD) and decoding its target address.
-pub fn open(key: &Key, packet: &[u8]) -> io::Result<(Address, Bytes)> {
+pub(super) fn open(key: &Key, packet: &[u8]) -> io::Result<(Address, Bytes)> {
     let method = key.method();
     let seed_len = method.seed_len();
     let tag_len = method.tag_len();

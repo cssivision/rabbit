@@ -1,31 +1,60 @@
-mod client;
+pub(crate) mod client;
 mod http;
 mod server;
 mod socks5;
 mod stream;
 
+use std::future::Future;
 use std::io;
+use std::net::SocketAddr;
+use std::pin::pin;
+use std::task::{Context, Poll, ready};
 use std::time::Duration;
 
+use awak::net::{TcpListener, TcpStream};
 use awak::time::timeout;
 use awak::util::{IdleTimeout, copy_bidirectional_with_sizes};
 use bytes::{BufMut, BytesMut};
 use futures_util::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+pub(crate) use server::serve;
+use stream::CryptoStream;
 
 use crate::addr::Address;
 use crate::{CHECK_INTERVAL, IDLE_TIMEOUT};
 
-pub(crate) use client::Client;
-pub(crate) use server::serve;
-pub(crate) use stream::CryptoStream;
-
 /// Buffer size for bidirectional stream relay (64 KiB).
-pub(crate) const COPY_BUFFER_SIZE: usize = 64 * 1024;
+const COPY_BUFFER_SIZE: usize = 64 * 1024;
+const MAX_BATCH_ACCEPTS: usize = 64;
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(1);
 const INITIAL_PADDING_LEN: usize = 16;
 
-pub(crate) async fn relay<A, B>(a: &mut A, b: &mut B, buf_size: usize) -> io::Result<(u64, u64)>
+fn poll_accept(
+    listener: &TcpListener,
+    cx: &mut Context<'_>,
+) -> Poll<io::Result<(TcpStream, SocketAddr)>> {
+    loop {
+        match ready!(pin!(listener.accept()).poll(cx)) {
+            Ok((socket, peer)) => {
+                let _ = socket.set_nodelay(true);
+                return Poll::Ready(Ok((socket, peer)));
+            }
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::ConnectionReset
+                        | io::ErrorKind::ConnectionAborted
+                        | io::ErrorKind::Interrupted
+                ) =>
+            {
+                log::debug!("accept tcp transient error: {e}");
+            }
+            Err(e) => return Poll::Ready(Err(e)),
+        }
+    }
+}
+
+async fn tunnel<A, B>(a: &mut A, b: &mut B, buf_size: usize) -> io::Result<(u64, u64)>
 where
     A: AsyncRead + AsyncWrite + Unpin + ?Sized,
     B: AsyncRead + AsyncWrite + Unpin + ?Sized,
@@ -40,7 +69,7 @@ where
     Ok((n1, n2))
 }
 
-pub(crate) async fn write_target_header<W>(
+async fn write_target_header<W>(
     writer: &mut W,
     target: &Address,
     is_aead2022: bool,
@@ -58,7 +87,7 @@ where
     writer.flush().await
 }
 
-pub(crate) async fn read_target_header<R>(reader: &mut R, is_aead2022: bool) -> io::Result<Address>
+async fn read_target_header<R>(reader: &mut R, is_aead2022: bool) -> io::Result<Address>
 where
     R: AsyncRead + Unpin + ?Sized,
 {

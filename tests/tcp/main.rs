@@ -8,21 +8,21 @@ use std::net::{SocketAddr, SocketAddrV4};
 use std::pin::pin;
 use std::time::Duration;
 
-use awak::net::{TcpStream, UnixStream};
+use awak::net::TcpStream;
 use awak::time::timeout;
 use futures_util::future::{Either, select, try_join, try_join_all};
 use futures_util::io::BufReader;
 use futures_util::{AsyncReadExt, AsyncWriteExt};
 use rabbit::cipher::Method;
 use rabbit::client::Client;
-use rabbit::config::{self, Addr, Transport};
+use rabbit::config::{self, Mode};
 use rabbit::server::Server;
 use rabbit_proc::RabbitProc;
 use rand::{Rng, SeedableRng, rngs::StdRng};
 
 use support::{
-    METHODS, TempUnixPath, bind_tcp_listener, check_headers, check_payload, password_for,
-    reserve_tcp, send_http_request, serve_http_echo, socks5_connect,
+    METHODS, bind_tcp_listener, check_headers, check_payload, password_for, reserve_tcp,
+    send_http_request, serve_http_echo, socks5_connect, socks5_udp_associate,
 };
 
 const SMOKE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -108,16 +108,18 @@ fn concurrent_multi_stream_bulk_relay() {
         let method = Method::Blake3ChaCha20Poly1305;
         let password = password_for(method).to_owned();
         let server = Server::new(&config::Server {
-            local_addr: Addr::Socket(relay_addr),
+            local_addr: relay_addr,
             password: password.clone(),
             method,
-            transport: Transport::Stream,
+            mode: Mode::TcpOnly,
         })?;
         let client = Client::new(&config::Client {
-            local_addr: Addr::Socket(local_addr),
+            local_addr,
             server_addr: relay_addr,
             password,
             method,
+            mode: Mode::TcpOnly,
+            udp_associate_addr: None,
         })?;
 
         let relay = pin!(async {
@@ -188,22 +190,26 @@ fn domain_target_and_wrong_key_rejection() {
         let bad_password = "AAAAAAAAAAAAAAAAAAAAAA==".to_owned();
 
         let server = Server::new(&config::Server {
-            local_addr: Addr::Socket(relay_addr),
+            local_addr: relay_addr,
             password: good_password.clone(),
             method,
-            transport: Transport::Stream,
+            mode: Mode::TcpOnly,
         })?;
         let good_client = Client::new(&config::Client {
-            local_addr: Addr::Socket(good_client_addr),
+            local_addr: good_client_addr,
             server_addr: relay_addr,
             password: good_password,
             method,
+            mode: Mode::TcpOnly,
+            udp_associate_addr: None,
         })?;
         let bad_client = Client::new(&config::Client {
-            local_addr: Addr::Socket(bad_client_addr),
+            local_addr: bad_client_addr,
             server_addr: relay_addr,
             password: bad_password,
             method,
+            mode: Mode::TcpOnly,
+            udp_associate_addr: None,
         })?;
 
         let relay = pin!(async {
@@ -277,7 +283,7 @@ fn domain_target_and_wrong_key_rejection() {
 #[test]
 fn cli_binary_end_to_end_tcp_relay() {
     let proc = RabbitProc::start_tcp(Method::Blake3Aes128Gcm, Some(2)).unwrap();
-    let client_addr = proc.client_addr.unwrap();
+    let client_addr = proc.client_addr;
 
     awak::block_on(timeout(SMOKE_TIMEOUT, async {
         let (target, target_addr) = bind_tcp_listener()?;
@@ -293,78 +299,35 @@ fn cli_binary_end_to_end_tcp_relay() {
 }
 
 #[test]
-fn unix_domain_socket_listener_relays_traffic() {
-    let sock_client = TempUnixPath::new("client");
-    let sock_server = TempUnixPath::new("server");
-
+fn tcp_only_listener_rejects_udp_associate() {
     awak::block_on(async {
         timeout(SMOKE_TIMEOUT, async {
-            let (target, target_addr) = bind_tcp_listener()?;
-            let server_port = reserve_tcp()?;
-            let server_addr = server_port.local_addr()?;
+            let client_port = reserve_tcp()?;
+            let client_addr = client_port.local_addr()?;
 
-            let server = Server::new(&config::Server {
-                local_addr: Addr::Socket(server_addr),
-                password: password_for(Method::Blake3Aes128Gcm).to_owned(),
-                method: Method::Blake3Aes128Gcm,
-                transport: Transport::Stream,
-            })?;
             let client = Client::new(&config::Client {
-                local_addr: Addr::Path(sock_client.path().to_path_buf()),
-                server_addr,
+                local_addr: client_addr,
+                server_addr: "127.0.0.1:9000".parse().unwrap(),
                 password: password_for(Method::Blake3Aes128Gcm).to_owned(),
                 method: Method::Blake3Aes128Gcm,
+                mode: Mode::TcpOnly,
+                udp_associate_addr: None,
             })?;
 
-            // Also verify Server::new accepts Unix stream path and rejects UDP on Unix path.
-            assert!(
-                Server::new(&config::Server {
-                    local_addr: Addr::Path(sock_server.path().to_path_buf()),
-                    password: "password".to_owned(),
-                    method: Method::Aes128Gcm,
-                    transport: Transport::Stream,
-                })
-                .is_ok()
-            );
-            assert!(
-                Server::new(&config::Server {
-                    local_addr: Addr::Path(sock_server.path().to_path_buf()),
-                    password: "password".to_owned(),
-                    method: Method::Aes128Gcm,
-                    transport: Transport::Packet,
-                })
-                .is_err()
-            );
-
-            drop(server_port);
-            let server_fut = pin!(server.serve());
+            drop(client_port);
             let client_fut = pin!(client.serve());
-            let services = select(server_fut, client_fut);
-
-            let round_trip = async {
-                let echo_fut = serve_http_echo(target, b"unix-ping", b"unix-pong");
-                let dial_fut = async {
-                    let mut stream = loop {
-                        match UnixStream::connect(sock_client.path()).await {
-                            Ok(s) => break s,
-                            Err(_) => awak::time::delay_for(Duration::from_millis(10)).await,
-                        }
-                    };
-                    socks5_connect(&mut stream, target_addr).await?;
-                    let req = format!(
-                        "POST /echo HTTP/1.1\r\nHost: {target_addr}\r\n\
-                         Content-Length: 9\r\nConnection: close\r\n\r\nunix-ping"
-                    );
-                    stream.write_all(req.as_bytes()).await?;
-                    let mut reader = BufReader::new(stream);
-                    check_headers(&mut reader, "HTTP/1.1 200 OK\r\n").await?;
-                    check_payload(&mut reader, b"unix-pong").await
-                };
-                try_join(echo_fut, dial_fut).await
+            let check_fut = async {
+                awak::time::delay_for(Duration::from_millis(10)).await;
+                let mut udp_req = TcpStream::connect(client_addr).await?;
+                assert_eq!(
+                    socks5_udp_associate(&mut udp_req).await.unwrap_err().kind(),
+                    io::ErrorKind::Unsupported
+                );
+                Ok(())
             };
 
-            match select(services, pin!(round_trip)).await {
-                Either::Right((res, _)) => res.map(|((), ())| ()),
+            match select(client_fut, pin!(check_fut)).await {
+                Either::Right((res, _)) => res,
                 Either::Left(_) => Err(io::Error::other("service exited unexpectedly")),
             }
         })
@@ -376,18 +339,20 @@ fn unix_domain_socket_listener_relays_traffic() {
 #[test]
 fn invalid_aead2022_psk_fails_synchronously_in_new() {
     let bad_client = config::Client {
-        local_addr: Addr::Socket("127.0.0.1:0".parse().unwrap()),
+        local_addr: "127.0.0.1:0".parse().unwrap(),
         server_addr: "127.0.0.1:9000".parse().unwrap(),
         password: "not-a-valid-16b-psk".to_owned(),
         method: Method::Blake3Aes128Gcm,
+        mode: Mode::TcpOnly,
+        udp_associate_addr: None,
     };
     assert!(Client::new(&bad_client).is_err());
 
     let bad_server = config::Server {
-        local_addr: Addr::Socket("127.0.0.1:0".parse().unwrap()),
+        local_addr: "127.0.0.1:0".parse().unwrap(),
         password: "short".to_owned(),
         method: Method::Blake3Aes256Gcm,
-        transport: Transport::Stream,
+        mode: Mode::TcpOnly,
     };
     assert!(Server::new(&bad_server).is_err());
 }
@@ -438,16 +403,18 @@ async fn run_relay(
     let password = password_for(method).to_owned();
 
     let server = Server::new(&config::Server {
-        local_addr: Addr::Socket(relay_addr),
+        local_addr: relay_addr,
         password: password.clone(),
         method,
-        transport: Transport::Stream,
+        mode: Mode::TcpOnly,
     })?;
     let client = Client::new(&config::Client {
-        local_addr: Addr::Socket(local_addr),
+        local_addr,
         server_addr: relay_addr,
         password,
         method,
+        mode: Mode::TcpOnly,
+        udp_associate_addr: None,
     })?;
 
     let relay = pin!(async {

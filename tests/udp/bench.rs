@@ -16,12 +16,10 @@ use bench_support::{
 };
 use getopts::Options;
 use rabbit::addr::Address;
-use rabbit::cipher::{Key, Method};
-use rabbit::udp::legacy;
-use rabbit::udp::sip022::Client;
+use rabbit::cipher::Method;
 use rabbit_proc::RabbitProc;
 use socket2::SockRef;
-use support::{LOOPBACK, UdpEcho, method_name, parse_methods, password_for};
+use support::{LOOPBACK, UdpEcho, method_name, parse_methods, socks5_udp_pack, socks5_udp_unpack};
 
 const MIB: f64 = (1024 * 1024) as f64;
 const SOCKET_BUF: usize = 4 * 1024 * 1024;
@@ -39,72 +37,42 @@ struct Settings {
     burst: Option<usize>,
 }
 
-enum ClientCodec {
-    Direct,
-    Legacy(Key),
-    Sip022(Client),
-}
-
-impl ClientCodec {
-    fn new(method: Option<Method>) -> io::Result<Self> {
-        let Some(method) = method else {
-            return Ok(Self::Direct);
-        };
-        let key = Key::new(method, password_for(method))?;
-        match Client::from_key(&key)? {
-            Some(client) => Ok(Self::Sip022(client)),
-            None => Ok(Self::Legacy(key)),
-        }
-    }
-
-    fn seal(&mut self, target: &Address, payload: &[u8]) -> io::Result<Vec<u8>> {
-        match self {
-            Self::Direct => Ok(payload.to_vec()),
-            Self::Legacy(key) => Ok(legacy::seal(key, target, payload)?.to_vec()),
-            Self::Sip022(client) => Ok(client.seal(target, payload)?.to_vec()),
-        }
-    }
-
-    fn open(&mut self, packet: &[u8]) -> io::Result<Vec<u8>> {
-        match self {
-            Self::Direct => Ok(packet.to_vec()),
-            Self::Legacy(key) => Ok(legacy::open(key, packet)?.1.to_vec()),
-            Self::Sip022(client) => Ok(client.open(packet)?.1.to_vec()),
-        }
-    }
-}
-
 struct Peer {
     socket: UdpSocket,
-    codec: ClientCodec,
+    proxied: bool,
 }
 
 impl Peer {
-    fn connect(addr: SocketAddr, method: Option<Method>) -> io::Result<Self> {
+    fn connect(addr: SocketAddr, proxied: bool) -> io::Result<Self> {
         let socket = UdpSocket::bind(LOOPBACK)?;
         let sock_ref = SockRef::from(&socket);
         let _ = sock_ref.set_recv_buffer_size(SOCKET_BUF);
         let _ = sock_ref.set_send_buffer_size(SOCKET_BUF);
         socket.connect(addr)?;
-        let codec = ClientCodec::new(method)?;
-        Ok(Self { socket, codec })
+        Ok(Self { socket, proxied })
     }
 
-    fn handshake(&mut self, target: &Address) -> io::Result<()> {
+    fn handshake(&self, target: &Address) -> io::Result<()> {
         self.socket.set_nonblocking(false)?;
         self.socket
             .set_read_timeout(Some(Duration::from_millis(200)))?;
+        let wire = if self.proxied {
+            socks5_udp_pack(target, b"warmup")
+        } else {
+            b"warmup".to_vec()
+        };
         let mut buf = [0u8; 256];
         for _ in 0..10 {
-            let wire = self.codec.seal(target, b"warmup")?;
             self.socket.send(&wire)?;
-            if let Ok(n) = self.socket.recv(&mut buf)
-                && self
-                    .codec
-                    .open(&buf[..n])
-                    .is_ok_and(|plain| plain == b"warmup")
-            {
-                return Ok(());
+            if let Ok(n) = self.socket.recv(&mut buf) {
+                let matched = if self.proxied {
+                    socks5_udp_unpack(&buf[..n]).is_ok_and(|(_, p)| p == b"warmup")
+                } else {
+                    &buf[..n] == b"warmup"
+                };
+                if matched {
+                    return Ok(());
+                }
             }
         }
         Err(io::Error::new(
@@ -116,23 +84,31 @@ impl Peer {
 
 struct Traffic<'a> {
     peers: &'a mut [Peer],
-    target: Address,
+    proxied: bool,
     fds: Vec<libc::pollfd>,
     tag: [u8; 8],
-    payload: Vec<u8>,
+    prefix_len: usize,
+    frame: Vec<u8>,
     buf: Vec<u8>,
     sent: Vec<Option<Instant>>,
     rtts: Vec<Duration>,
 }
 
 impl<'a> Traffic<'a> {
-    fn new(peers: &'a mut [Peer], target: Address, size: usize) -> io::Result<Self> {
+    fn new(peers: &'a mut [Peer], target: &Address, size: usize) -> io::Result<Self> {
         static NEXT: AtomicU64 = AtomicU64::new(1);
+        let proxied = peers[0].proxied;
         for peer in peers.iter() {
             peer.socket.set_nonblocking(true)?;
         }
         let tag = NEXT.fetch_add(1, Ordering::Relaxed).to_be_bytes();
-        let mut payload = vec![0u8; size];
+        let mut frame = if proxied {
+            socks5_udp_pack(target, &vec![0u8; size])
+        } else {
+            vec![0u8; size]
+        };
+        let prefix_len = frame.len() - size;
+        let payload = &mut frame[prefix_len..];
         payload[..8].copy_from_slice(&tag);
         for (i, byte) in payload[16..].iter_mut().enumerate() {
             *byte = ((i.wrapping_mul(73).wrapping_add(11)) & 0xff) as u8;
@@ -147,10 +123,11 @@ impl<'a> Traffic<'a> {
             .collect();
         Ok(Self {
             peers,
-            target,
+            proxied,
             fds,
             tag,
-            payload,
+            prefix_len,
+            frame,
             buf: vec![0; RECV_BUF],
             sent: Vec::new(),
             rtts: Vec::new(),
@@ -159,13 +136,14 @@ impl<'a> Traffic<'a> {
 
     fn send(&mut self) -> io::Result<()> {
         let seq = self.sent.len();
-        self.payload[8..16].copy_from_slice(&(seq as u64).to_be_bytes());
-        let tail = self.payload.len() - 1;
-        self.payload[tail] = (seq as u8) ^ 0xa5;
-        let peer = &mut self.peers[seq % self.peers.len()];
-        let wire = peer.codec.seal(&self.target, &self.payload)?;
+        let payload = &mut self.frame[self.prefix_len..];
+        payload[8..16].copy_from_slice(&(seq as u64).to_be_bytes());
+        let tail = payload.len() - 1;
+        payload[tail] = (seq as u8) ^ 0xa5;
+
+        let peer = &self.peers[seq % self.peers.len()];
         let start = Instant::now();
-        match peer.socket.send(&wire) {
+        match peer.socket.send(&self.frame) {
             Ok(_) => {}
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
             Err(e) => return Err(e),
@@ -197,8 +175,9 @@ impl<'a> Traffic<'a> {
         }
 
         let peer_count = self.peers.len();
-        let expected_len = self.payload.len();
-        for (i, (fd, peer)) in self.fds.iter().zip(self.peers.iter_mut()).enumerate() {
+        let expected_body = &self.frame[self.prefix_len..];
+        let expected_len = expected_body.len();
+        for (i, (fd, peer)) in self.fds.iter().zip(self.peers.iter()).enumerate() {
             if fd.revents == 0 {
                 continue;
             }
@@ -206,8 +185,13 @@ impl<'a> Traffic<'a> {
             for _ in 0..64 {
                 match peer.socket.recv(&mut self.buf) {
                     Ok(n) => {
-                        let Ok(plain) = peer.codec.open(&self.buf[..n]) else {
-                            continue;
+                        let plain = if self.proxied {
+                            let Ok((_, plain)) = socks5_udp_unpack(&self.buf[..n]) else {
+                                continue;
+                            };
+                            plain
+                        } else {
+                            &self.buf[..n]
                         };
                         if plain.len() != expected_len || plain[..8] != self.tag {
                             continue;
@@ -215,7 +199,7 @@ impl<'a> Traffic<'a> {
                         let seq = u64::from_be_bytes(plain[8..16].try_into().unwrap());
                         let expected_tail = (seq as u8) ^ 0xa5;
                         if plain[expected_len - 1] != expected_tail
-                            || plain[16..expected_len - 1] != self.payload[16..expected_len - 1]
+                            || plain[16..expected_len - 1] != expected_body[16..expected_len - 1]
                         {
                             return Err(io::Error::new(
                                 io::ErrorKind::InvalidData,
@@ -245,7 +229,7 @@ impl<'a> Traffic<'a> {
 
 fn workload(
     peers: &mut [Peer],
-    target: Address,
+    target: &Address,
     duration: Duration,
     size: usize,
     rate: usize,
@@ -309,7 +293,7 @@ fn workload(
 fn exercise(
     addr: SocketAddr,
     echo_addr: SocketAddr,
-    method: Option<Method>,
+    proxied: bool,
     pid: Option<u32>,
     settings: &Settings,
     mut report: impl FnMut(String, Metrics),
@@ -319,7 +303,7 @@ fn exercise(
     for count in std::iter::once(1).chain(settings.peers.iter().copied()) {
         let mut peers = Vec::with_capacity(count);
         for _ in 0..count {
-            let mut peer = Peer::connect(addr, method)?;
+            let peer = Peer::connect(addr, proxied)?;
             peer.handshake(&target)?;
             peers.push(peer);
         }
@@ -327,7 +311,7 @@ fn exercise(
             let before = pid.and_then(process_metrics);
             let mut result = workload(
                 &mut peers,
-                target.clone(),
+                &target,
                 settings.seconds,
                 settings.size,
                 rate,
@@ -347,12 +331,12 @@ fn exercise(
     }
 
     if settings.large_size > 0 {
-        let mut peer = Peer::connect(addr, method)?;
+        let mut peer = Peer::connect(addr, proxied)?;
         peer.handshake(&target)?;
         let before = pid.and_then(process_metrics);
         let mut result = workload(
             std::slice::from_mut(&mut peer),
-            target.clone(),
+            &target,
             settings.seconds,
             settings.large_size,
             settings.large_rate,
@@ -377,13 +361,13 @@ fn exercise(
 
     if settings.churn > 0 {
         let mut peers: Vec<_> = (0..settings.churn)
-            .map(|_| Peer::connect(addr, method))
+            .map(|_| Peer::connect(addr, proxied))
             .collect::<io::Result<_>>()?;
         report(
             format!("{} new peers", settings.churn),
             workload(
                 &mut peers,
-                target,
+                &target,
                 settings.seconds,
                 64,
                 4000,
@@ -511,11 +495,11 @@ fn main() -> io::Result<()> {
             let proc = method
                 .map(|m| RabbitProc::start_udp(m, echo.addr, workers))
                 .transpose()?;
-            let addr = proc.as_ref().map_or(echo.addr, |p| p.server_addr);
+            let addr = proc.as_ref().map_or(echo.addr, |p| p.client_addr);
             exercise(
                 addr,
                 echo.addr,
-                *method,
+                method.is_some(),
                 proc.as_ref().map(RabbitProc::pid),
                 &settings,
                 |case, result| report.record(label, case, result),

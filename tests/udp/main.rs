@@ -12,32 +12,114 @@ use awak::net::{TcpStream, UdpSocket};
 use awak::time::timeout;
 use futures_util::future::{Either, select, try_join, try_join_all};
 use rabbit::addr::Address;
-use rabbit::cipher::{Key, Method};
-use rabbit::config::{self, Addr, Transport};
+use rabbit::cipher::Method;
+use rabbit::client::Client;
+use rabbit::config::{self, Mode};
 use rabbit::server::Server;
-use rabbit::udp::legacy;
-use rabbit::udp::sip022::Client;
 use rabbit_proc::RabbitProc;
 use rand::{Rng, SeedableRng, rngs::StdRng};
 
 use support::{
-    LOOPBACK, METHODS, UdpEcho, bind_tcp_listener, password_for, reserve_udp, send_http_request,
-    serve_http_echo,
+    LOOPBACK, METHODS, UdpEcho, bind_tcp_listener, password_for, reserve_both, reserve_tcp,
+    reserve_udp, send_http_request, serve_http_echo, socks5_udp_associate, socks5_udp_pack,
+    socks5_udp_unpack,
 };
 
 const TEST_TIMEOUT: Duration = Duration::from_secs(15);
 
 #[test]
-fn udp_loopback_across_cipher_families() {
+fn udp_relay_across_cipher_families_and_isolates_peers() {
     let echo = UdpEcho::start().unwrap();
+    let target = Address::Socket(echo.addr);
+    let domain_target = Address::Domain("127.0.0.1".to_owned(), echo.addr.port());
 
     for &method in METHODS {
-        awak::block_on(async {
-            timeout(TEST_TIMEOUT, run_udp_round_trip(method, echo.addr))
-                .await
-                .unwrap_or_else(|_| panic!("{method:?} UDP test timed out"))
-                .unwrap_or_else(|e| panic!("{method:?} UDP test failed: {e}"));
-        });
+        awak::block_on(timeout(TEST_TIMEOUT, async {
+            let srv_port = reserve_udp()?;
+            let server_addr = srv_port.local_addr()?;
+            let (cli_tcp, cli_udp, client_addr) = reserve_both()?;
+            let password = password_for(method).to_owned();
+
+            let server = Server::new(&config::Server {
+                local_addr: server_addr,
+                password: password.clone(),
+                method,
+                mode: Mode::UdpOnly,
+            })?;
+            let client = Client::new(&config::Client {
+                local_addr: client_addr,
+                server_addr,
+                password,
+                method,
+                mode: Mode::TcpAndUdp,
+                udp_associate_addr: None,
+            })?;
+
+            let srv_fut = pin!(async {
+                drop(srv_port);
+                server.serve().await
+            });
+            let cli_fut = pin!(async {
+                drop((cli_tcp, cli_udp));
+                client.serve().await
+            });
+            let services = select(srv_fut, cli_fut);
+
+            let check_fut = async {
+                awak::time::delay_for(Duration::from_millis(10)).await;
+                let mut ctrl = TcpStream::connect(client_addr).await?;
+                let relay_addr = socks5_udp_associate(&mut ctrl).await?;
+                assert_eq!(relay_addr, client_addr);
+
+                let sock_a = bind_local_udp(relay_addr)?;
+                let sock_b = bind_local_udp(relay_addr)?;
+                let mut recv_buf = vec![0u8; 65_536];
+
+                // Fragmented datagram (FRAG = 1) must be dropped without breaking subsequent packets.
+                let mut frag = socks5_udp_pack(&target, b"fragment");
+                frag[2] = 1;
+                sock_a.send(&frag).await?;
+
+                for (idx, size) in [0usize, 1, 1400, 16_384, 32_000].into_iter().enumerate() {
+                    let payload: Vec<u8> = (0..size).map(|i| ((i + idx) % 251) as u8).collect();
+                    sock_a.send(&socks5_udp_pack(&target, &payload)).await?;
+                    let n = sock_a.recv(&mut recv_buf).await?;
+                    let (source, decoded) = socks5_udp_unpack(&recv_buf[..n])?;
+                    assert_eq!(source, target);
+                    assert_eq!(decoded, &payload[..]);
+                }
+
+                // Domain target encrypted end-to-end and resolved on the server.
+                sock_a
+                    .send(&socks5_udp_pack(&domain_target, b"domain-echo"))
+                    .await?;
+                let n = sock_a.recv(&mut recv_buf).await?;
+                let (source, decoded) = socks5_udp_unpack(&recv_buf[..n])?;
+                assert_eq!(source, target);
+                assert_eq!(decoded, b"domain-echo");
+
+                // Distinct local UDP peers get isolated upstream sockets on the server.
+                let probe = socks5_udp_pack(&target, b"what-port");
+                sock_a.send(&probe).await?;
+                sock_b.send(&probe).await?;
+                let na = sock_a.recv(&mut recv_buf).await?;
+                let port_a = socks5_udp_unpack(&recv_buf[..na])?.1.to_vec();
+                let nb = sock_b.recv(&mut recv_buf).await?;
+                let port_b = socks5_udp_unpack(&recv_buf[..nb])?.1.to_vec();
+                assert_eq!(port_a.len(), 2);
+                assert_eq!(port_b.len(), 2);
+                assert_ne!(port_a, port_b, "{method:?} shared upstream UDP port");
+
+                Ok::<(), io::Error>(())
+            };
+
+            match select(services, pin!(check_fut)).await {
+                Either::Right((res, _)) => res,
+                Either::Left(_) => Err(io::Error::other("service stopped early")),
+            }
+        }))
+        .unwrap_or_else(|_| panic!("{method:?} UDP test timed out"))
+        .unwrap_or_else(|e| panic!("{method:?} UDP test failed: {e}"));
     }
 }
 
@@ -53,52 +135,37 @@ fn udp_large_datagrams_across_cipher_families() {
         Method::Blake3ChaCha20Poly1305,
     ] {
         awak::block_on(timeout(TEST_TIMEOUT, async {
-            let port = reserve_udp()?;
-            let server_addr = port.local_addr()?;
-            let password = password_for(method);
-            let key = Key::new(method, password)?;
-
-            let server = Server::new(&config::Server {
-                local_addr: Addr::Socket(server_addr),
-                password: password.to_owned(),
-                method,
-                transport: Transport::Packet,
-            })?;
-
-            let serve_fut = pin!(async {
-                drop(port);
+            let (srv_port, cli_port, server, client, client_addr) = setup_udp_pair(method)?;
+            let srv_fut = pin!(async {
+                drop(srv_port);
                 server.serve().await
             });
+            let cli_fut = pin!(async {
+                drop(cli_port);
+                client.serve().await
+            });
+            let services = select(srv_fut, cli_fut);
 
             let check_fut = async {
-                let sock = bind_connected_client(server_addr).await?;
-                let mut sip = Client::from_key(&key)?;
+                awak::time::delay_for(Duration::from_millis(10)).await;
+                let sock = bind_local_udp(client_addr)?;
                 let mut recv_buf = vec![0u8; 65_536];
                 let mut rng = StdRng::seed_from_u64(7);
 
                 for size in [48 * 1024usize, 60 * 1024] {
                     let mut payload = vec![0u8; size];
                     rng.fill_bytes(&mut payload);
-                    let wire = match &mut sip {
-                        Some(client) => client.seal(&target, &payload)?,
-                        None => legacy::seal(&key, &target, &payload)?,
-                    };
-                    sock.send(&wire).await?;
+                    sock.send(&socks5_udp_pack(&target, &payload)).await?;
                     let n = sock.recv(&mut recv_buf).await?;
-                    let (_, decoded) = match &mut sip {
-                        Some(client) => client.open(&recv_buf[..n])?,
-                        None => legacy::open(&key, &recv_buf[..n])?,
-                    };
-                    assert_eq!(&decoded[..], &payload[..], "{method:?} size={size}");
+                    let (_, decoded) = socks5_udp_unpack(&recv_buf[..n])?;
+                    assert_eq!(decoded, &payload[..], "{method:?} size={size}");
                 }
                 Ok::<(), io::Error>(())
             };
 
-            match select(serve_fut, pin!(check_fut)).await {
+            match select(services, pin!(check_fut)).await {
                 Either::Right((res, _)) => res,
-                Either::Left((res, _)) => {
-                    res.and_then(|()| Err(io::Error::other("server stopped early")))
-                }
+                Either::Left(_) => Err(io::Error::other("service stopped early")),
             }
         }))
         .unwrap()
@@ -116,32 +183,23 @@ fn udp_multi_peer_concurrent_high_volume() {
 
     for method in [Method::Aes128Gcm, Method::Blake3Aes128Gcm] {
         awak::block_on(timeout(TEST_TIMEOUT, async {
-            let port = reserve_udp()?;
-            let server_addr = port.local_addr()?;
-            let password = password_for(method);
-            let key = Key::new(method, password)?;
-
-            let server = Server::new(&config::Server {
-                local_addr: Addr::Socket(server_addr),
-                password: password.to_owned(),
-                method,
-                transport: Transport::Packet,
-            })?;
-
-            let serve_fut = pin!(async {
-                drop(port);
+            let (srv_port, cli_port, server, client, client_addr) = setup_udp_pair(method)?;
+            let srv_fut = pin!(async {
+                drop(srv_port);
                 server.serve().await
             });
+            let cli_fut = pin!(async {
+                drop(cli_port);
+                client.serve().await
+            });
+            let services = select(srv_fut, cli_fut);
 
             let check_fut = async {
-                awak::time::delay_for(Duration::from_millis(5)).await;
+                awak::time::delay_for(Duration::from_millis(10)).await;
                 try_join_all((0..PEERS).map(|peer_idx| {
-                    let key = key.clone();
                     let target = target.clone();
                     async move {
-                        let sock = UdpSocket::bind(SocketAddr::from(LOOPBACK))?;
-                        sock.connect(server_addr)?;
-                        let mut sip = Client::from_key(&key)?;
+                        let sock = bind_local_udp(client_addr)?;
                         let mut recv_buf = vec![0u8; 4096];
 
                         for seq in 0..PACKETS_PER_PEER {
@@ -152,17 +210,10 @@ fn udp_multi_peer_concurrent_high_volume() {
                                 *b = ((peer_idx + seq + i) & 0xff) as u8;
                             }
 
-                            let wire = match &mut sip {
-                                Some(client) => client.seal(&target, &payload)?,
-                                None => legacy::seal(&key, &target, &payload)?,
-                            };
-                            sock.send(&wire).await?;
+                            sock.send(&socks5_udp_pack(&target, &payload)).await?;
                             let n = sock.recv(&mut recv_buf).await?;
-                            let (_, decoded) = match &mut sip {
-                                Some(client) => client.open(&recv_buf[..n])?,
-                                None => legacy::open(&key, &recv_buf[..n])?,
-                            };
-                            assert_eq!(&decoded[..], &payload[..]);
+                            let (_, decoded) = socks5_udp_unpack(&recv_buf[..n])?;
+                            assert_eq!(decoded, &payload[..]);
                         }
                         Ok::<(), io::Error>(())
                     }
@@ -171,11 +222,9 @@ fn udp_multi_peer_concurrent_high_volume() {
                 Ok::<(), io::Error>(())
             };
 
-            match select(serve_fut, pin!(check_fut)).await {
+            match select(services, pin!(check_fut)).await {
                 Either::Right((res, _)) => res,
-                Either::Left((res, _)) => {
-                    res.and_then(|()| Err(io::Error::other("server stopped early")))
-                }
+                Either::Left(_) => Err(io::Error::other("service stopped early")),
             }
         }))
         .unwrap()
@@ -184,83 +233,97 @@ fn udp_multi_peer_concurrent_high_volume() {
 }
 
 #[test]
-fn udp_sessions_keep_isolated_upstream_sockets_and_reject_replays() {
+fn udp_wire_replays_are_dropped_in_both_directions() {
     let echo = UdpEcho::start().unwrap();
     let target = Address::Socket(echo.addr);
+    let method = Method::Blake3Aes128Gcm;
+    let password = password_for(method).to_owned();
 
-    awak::block_on(async {
-        timeout(TEST_TIMEOUT, async {
-            let port = reserve_udp()?;
-            let server_addr = port.local_addr()?;
-            let password = password_for(Method::Blake3Aes128Gcm);
-            let key = Key::new(Method::Blake3Aes128Gcm, password)?;
+    awak::block_on(timeout(TEST_TIMEOUT, async {
+        let srv_port = reserve_udp()?;
+        let server_addr = srv_port.local_addr()?;
+        let cli_port = reserve_udp()?;
+        let client_addr = cli_port.local_addr()?;
 
-            let server = Server::new(&config::Server {
-                local_addr: Addr::Socket(server_addr),
-                password: password.to_owned(),
-                method: Method::Blake3Aes128Gcm,
-                transport: Transport::Packet,
-            })?;
+        // Duplicating MITM UDP socket between Client and Server: forwards every wire packet twice
+        // in both directions so both Server and Client SIP022 replay windows are exercised.
+        let mitm_client_side = UdpSocket::bind(SocketAddr::from(LOOPBACK))?;
+        let mitm_addr = mitm_client_side.local_addr()?;
+        let mitm_server_side = UdpSocket::bind(SocketAddr::from(LOOPBACK))?;
+        mitm_server_side.connect(server_addr)?;
 
-            let serve_fut = pin!(async {
-                drop(port);
-                server.serve().await
-            });
+        let server = Server::new(&config::Server {
+            local_addr: server_addr,
+            password: password.clone(),
+            method,
+            mode: Mode::UdpOnly,
+        })?;
+        let client = Client::new(&config::Client {
+            local_addr: client_addr,
+            server_addr: mitm_addr,
+            password,
+            method,
+            mode: Mode::UdpOnly,
+            udp_associate_addr: None,
+        })?;
 
-            let check_fut = async {
-                let sock_a = bind_connected_client(server_addr).await?;
-                let sock_b = bind_connected_client(server_addr).await?;
-                let mut client_a = Client::new(&key)?;
-                let mut client_b = Client::new(&key)?;
+        let mitm_fut = pin!(async {
+            let mut buf_up = vec![0u8; 4096];
+            let mut buf_down = vec![0u8; 4096];
+            loop {
+                let (n_up, client_peer) = mitm_client_side.recv_from(&mut buf_up).await?;
+                mitm_server_side.send(&buf_up[..n_up]).await?;
+                mitm_server_side.send(&buf_up[..n_up]).await?;
 
-                // Distinct client sessions must receive distinct upstream UDP ports.
-                let pkt_a1 = client_a.seal(&target, b"what-port")?;
-                let pkt_b1 = client_b.seal(&target, b"what-port")?;
-                sock_a.send(&pkt_a1).await?;
-                sock_b.send(&pkt_b1).await?;
+                let n_down = mitm_server_side.recv(&mut buf_down).await?;
+                mitm_client_side
+                    .send_to(&buf_down[..n_down], client_peer)
+                    .await?;
+                mitm_client_side
+                    .send_to(&buf_down[..n_down], client_peer)
+                    .await?;
+            }
+            #[allow(unreachable_code)]
+            Ok::<(), io::Error>(())
+        });
+        let srv_fut = pin!(async {
+            drop(srv_port);
+            server.serve().await
+        });
+        let cli_fut = pin!(async {
+            drop(cli_port);
+            client.serve().await
+        });
+        let services = select(select(srv_fut, cli_fut), mitm_fut);
 
-                let mut buf = vec![0u8; 2048];
-                let na = sock_a.recv(&mut buf).await?;
-                let (_, port_a) = client_a.open(&buf[..na])?;
-                let nb = sock_b.recv(&mut buf).await?;
-                let (_, port_b) = client_b.open(&buf[..nb])?;
+        let check_fut = async {
+            awak::time::delay_for(Duration::from_millis(10)).await;
+            let sock = bind_local_udp(client_addr)?;
+            let mut buf = [0u8; 256];
 
-                assert_eq!(port_a.len(), 2);
-                assert_eq!(port_b.len(), 2);
-                assert_ne!(
-                    port_a, port_b,
-                    "distinct sessions shared the same upstream UDP port"
-                );
+            for msg in [b"pkt-1".as_slice(), b"pkt-2"] {
+                sock.send(&socks5_udp_pack(&target, msg)).await?;
+                let n = sock.recv(&mut buf).await?;
+                assert_eq!(socks5_udp_unpack(&buf[..n])?.1, msg);
 
-                // Replaying packet_id = 1 must be dropped without producing a reply.
-                sock_a.send(&pkt_a1).await?;
+                // Neither the replayed request nor the replayed reply may produce a duplicate.
                 assert!(
-                    timeout(Duration::from_millis(150), sock_a.recv(&mut buf))
+                    timeout(Duration::from_millis(100), sock.recv(&mut buf))
                         .await
                         .is_err(),
-                    "replayed SIP022 datagram produced an unexpected reply"
+                    "replayed SIP022 wire packet leaked a duplicate datagram"
                 );
-
-                // Next packet_id = 2 on the same session must still succeed.
-                let pkt_a2 = client_a.seal(&target, b"after-replay")?;
-                sock_a.send(&pkt_a2).await?;
-                let n2 = sock_a.recv(&mut buf).await?;
-                let (_, rep_a2) = client_a.open(&buf[..n2])?;
-                assert_eq!(&rep_a2[..], b"after-replay");
-                Ok::<(), io::Error>(())
-            };
-
-            match select(serve_fut, pin!(check_fut)).await {
-                Either::Right((res, _)) => res,
-                Either::Left((res, _)) => {
-                    res.and_then(|()| Err(io::Error::other("server stopped early")))
-                }
             }
-        })
-        .await
-        .unwrap()
-        .unwrap();
-    });
+            Ok::<(), io::Error>(())
+        };
+
+        match select(services, pin!(check_fut)).await {
+            Either::Right((res, _)) => res,
+            Either::Left(_) => Err(io::Error::other("service stopped early")),
+        }
+    }))
+    .unwrap()
+    .unwrap();
 }
 
 #[test]
@@ -273,67 +336,66 @@ fn udp_corrupt_and_wrong_key_packets_are_dropped_without_disrupting_valid_peers(
         (Method::Blake3Aes128Gcm, "AAAAAAAAAAAAAAAAAAAAAA=="),
     ] {
         awak::block_on(timeout(TEST_TIMEOUT, async {
-            let port = reserve_udp()?;
-            let server_addr = port.local_addr()?;
-            let password = password_for(method);
-            let good_key = Key::new(method, password)?;
-            let bad_key = Key::new(method, wrong_pass)?;
-
-            let server = Server::new(&config::Server {
-                local_addr: Addr::Socket(server_addr),
-                password: password.to_owned(),
+            let (srv_port, good_cli_port, server, good_client, good_client_addr) =
+                setup_udp_pair(method)?;
+            let server_addr = srv_port.local_addr()?;
+            let bad_cli_port = reserve_udp()?;
+            let bad_client_addr = bad_cli_port.local_addr()?;
+            let bad_client = Client::new(&config::Client {
+                local_addr: bad_client_addr,
+                server_addr,
+                password: wrong_pass.to_owned(),
                 method,
-                transport: Transport::Packet,
+                mode: Mode::UdpOnly,
+                udp_associate_addr: None,
             })?;
 
-            let serve_fut = pin!(async {
-                drop(port);
+            let srv_fut = pin!(async {
+                drop(srv_port);
                 server.serve().await
             });
+            let good_fut = pin!(async {
+                drop(good_cli_port);
+                good_client.serve().await
+            });
+            let bad_fut = pin!(async {
+                drop(bad_cli_port);
+                bad_client.serve().await
+            });
+            let services = select(srv_fut, select(good_fut, bad_fut));
 
             let check_fut = async {
-                let good_sock = bind_connected_client(server_addr).await?;
-                let bad_sock = bind_connected_client(server_addr).await?;
-                let mut good_sip = Client::from_key(&good_key)?;
-                let mut bad_sip = Client::from_key(&bad_key)?;
+                awak::time::delay_for(Duration::from_millis(10)).await;
+                let raw_garbage_sock = bind_local_udp(server_addr)?;
+                let bad_sock = bind_local_udp(bad_client_addr)?;
+                let good_sock = bind_local_udp(good_client_addr)?;
 
-                // Send truncated, random garbage, and wrong-key datagrams.
-                bad_sock.send(&[0x01, 0x02, 0x03]).await?;
-                bad_sock.send(&[0xff; 64]).await?;
-                let wrong_wire = match &mut bad_sip {
-                    Some(client) => client.seal(&target, b"bad")?,
-                    None => legacy::seal(&bad_key, &target, b"bad")?,
-                };
-                bad_sock.send(&wrong_wire).await?;
+                // Truncated/garbage packets to both server and client, plus wrong-key relay.
+                raw_garbage_sock.send(&[0x01, 0x02, 0x03]).await?;
+                raw_garbage_sock.send(&[0xff; 64]).await?;
+                good_sock.send(&[0x01, 0x02]).await?;
+                bad_sock.send(&socks5_udp_pack(&target, b"bad")).await?;
 
-                let mut buf = vec![0u8; 2048];
+                let mut buf = [0u8; 256];
                 assert!(
                     timeout(Duration::from_millis(100), bad_sock.recv(&mut buf))
                         .await
                         .is_err(),
-                    "corrupt/wrong-key UDP packets must be dropped"
+                    "wrong-key UDP client must not receive upstream replies"
                 );
 
-                // Valid peer must still get immediate replies.
-                let good_wire = match &mut good_sip {
-                    Some(client) => client.seal(&target, b"still-alive")?,
-                    None => legacy::seal(&good_key, &target, b"still-alive")?,
-                };
-                good_sock.send(&good_wire).await?;
+                // Valid client must still get immediate replies.
+                good_sock
+                    .send(&socks5_udp_pack(&target, b"still-alive"))
+                    .await?;
                 let n = good_sock.recv(&mut buf).await?;
-                let (_, decoded) = match &mut good_sip {
-                    Some(client) => client.open(&buf[..n])?,
-                    None => legacy::open(&good_key, &buf[..n])?,
-                };
-                assert_eq!(&decoded[..], b"still-alive");
+                assert_eq!(socks5_udp_unpack(&buf[..n])?.1, b"still-alive");
                 Ok::<(), io::Error>(())
             };
 
-            match select(serve_fut, pin!(check_fut)).await {
+            match select(services, pin!(check_fut)).await {
                 Either::Right((res, _)) => res,
-                Either::Left((res, _)) => {
-                    res.and_then(|()| Err(io::Error::other("server stopped early")))
-                }
+                Either::Left(_) => Err(io::Error::other("service stopped early")),
             }
         }))
         .unwrap()
@@ -342,13 +404,92 @@ fn udp_corrupt_and_wrong_key_packets_are_dropped_without_disrupting_valid_peers(
 }
 
 #[test]
-fn both_transport_serves_concurrent_tcp_and_udp_traffic() {
+fn udp_associate_advertises_configured_addr_and_supports_override() {
+    let echo = UdpEcho::start().unwrap();
+    let target = Address::Socket(echo.addr);
+    let method = Method::Blake3Aes128Gcm;
+    let password = password_for(method).to_owned();
+
+    awak::block_on(timeout(TEST_TIMEOUT, async {
+        let srv_port = reserve_udp()?;
+        let server_addr = srv_port.local_addr()?;
+
+        let tcp_res = reserve_tcp()?;
+        let tcp_port = tcp_res.local_addr()?.port();
+        let wildcard_tcp: SocketAddr = ([0, 0, 0, 0], tcp_port).into();
+
+        let udp_res = reserve_udp()?;
+        let udp_listen_addr = udp_res.local_addr()?;
+        let advertised_addr: SocketAddr = ([0, 0, 0, 0], udp_listen_addr.port()).into();
+
+        let server = Server::new(&config::Server {
+            local_addr: server_addr,
+            password: password.clone(),
+            method,
+            mode: Mode::UdpOnly,
+        })?;
+        let tcp_client = Client::new(&config::Client {
+            local_addr: wildcard_tcp,
+            server_addr,
+            password: password.clone(),
+            method,
+            mode: Mode::TcpOnly,
+            udp_associate_addr: Some(advertised_addr),
+        })?;
+        let udp_client = Client::new(&config::Client {
+            local_addr: udp_listen_addr,
+            server_addr,
+            password,
+            method,
+            mode: Mode::UdpOnly,
+            udp_associate_addr: None,
+        })?;
+
+        let srv_fut = pin!(async {
+            drop(srv_port);
+            server.serve().await
+        });
+        let cli_fut = pin!(async {
+            drop((tcp_res, udp_res));
+            try_join(tcp_client.serve(), udp_client.serve())
+                .await
+                .map(|_| ())
+        });
+        let services = select(srv_fut, cli_fut);
+
+        let check_fut = async {
+            awak::time::delay_for(Duration::from_millis(10)).await;
+            let mut ctrl = TcpStream::connect(SocketAddr::from(([127, 0, 0, 1], tcp_port))).await?;
+            let bnd = socks5_udp_associate(&mut ctrl).await?;
+            assert_eq!(bnd, advertised_addr);
+
+            let sock = bind_local_udp(SocketAddr::from(([127, 0, 0, 1], bnd.port())))?;
+            sock.send(&socks5_udp_pack(&target, b"nat-mapped")).await?;
+
+            let mut buf = [0u8; 128];
+            let n = sock.recv(&mut buf).await?;
+            let (source, payload) = socks5_udp_unpack(&buf[..n])?;
+            assert_eq!(source, target);
+            assert_eq!(payload, b"nat-mapped");
+            Ok::<(), io::Error>(())
+        };
+
+        match select(services, pin!(check_fut)).await {
+            Either::Right((res, _)) => res,
+            Either::Left(_) => Err(io::Error::other("service stopped early")),
+        }
+    }))
+    .unwrap()
+    .unwrap();
+}
+
+#[test]
+fn tcp_and_udp_mode_serves_concurrent_traffic() {
     let echo = UdpEcho::start().unwrap();
     let udp_target = Address::Socket(echo.addr);
     let method = Method::Blake3Aes256Gcm;
     let proc = RabbitProc::start_both(method, echo.addr, Some(2)).unwrap();
-    let client_addr = proc.client_addr.unwrap();
-    let server_addr = proc.server_addr;
+    let client_addr = proc.client_addr;
 
     let mut tcp_upload = vec![0u8; 4 * 1024 * 1024 + 13];
     let mut tcp_download = vec![0u8; 4 * 1024 * 1024 + 19];
@@ -358,7 +499,6 @@ fn both_transport_serves_concurrent_tcp_and_udp_traffic() {
 
     awak::block_on(timeout(TEST_TIMEOUT, async {
         let (tcp_target, tcp_target_addr): (_, SocketAddrV4) = bind_tcp_listener()?;
-        let key = Key::new(method, password_for(method))?;
 
         let tcp_work = async {
             let dial_tcp = async {
@@ -373,18 +513,20 @@ fn both_transport_serves_concurrent_tcp_and_udp_traffic() {
         };
 
         let udp_work = async {
-            let udp_sock = UdpSocket::bind(SocketAddr::from(LOOPBACK))?;
-            udp_sock.connect(server_addr)?;
-            let mut sip = Client::new(&key)?;
+            let mut ctrl = TcpStream::connect(client_addr).await?;
+            let relay_udp_addr = socks5_udp_associate(&mut ctrl).await?;
+            let udp_sock = bind_local_udp(relay_udp_addr)?;
             let mut buf = vec![0u8; 4096];
 
             for seq in 1..=200u64 {
                 let msg = format!("both-udp-packet-{seq:04}");
-                let pkt = sip.seal(&udp_target, msg.as_bytes())?;
-                udp_sock.send(&pkt).await?;
+                udp_sock
+                    .send(&socks5_udp_pack(&udp_target, msg.as_bytes()))
+                    .await?;
                 let n = udp_sock.recv(&mut buf).await?;
-                let (_, payload) = sip.open(&buf[..n])?;
-                assert_eq!(&payload[..], msg.as_bytes());
+                let (source, payload) = socks5_udp_unpack(&buf[..n])?;
+                assert_eq!(source, udp_target);
+                assert_eq!(payload, msg.as_bytes());
             }
             Ok::<(), io::Error>(())
         };
@@ -396,73 +538,40 @@ fn both_transport_serves_concurrent_tcp_and_udp_traffic() {
     .unwrap();
 }
 
-async fn run_udp_round_trip(method: Method, echo_addr: SocketAddr) -> io::Result<()> {
-    let port = reserve_udp()?;
-    let server_addr = port.local_addr()?;
-    let password = password_for(method);
-    let key = Key::new(method, password)?;
-    let target = Address::Socket(echo_addr);
+fn setup_udp_pair(
+    method: Method,
+) -> io::Result<(
+    support::ReservedPort,
+    support::ReservedPort,
+    Server,
+    Client,
+    SocketAddr,
+)> {
+    let srv_port = reserve_udp()?;
+    let server_addr = srv_port.local_addr()?;
+    let cli_port = reserve_udp()?;
+    let client_addr = cli_port.local_addr()?;
+    let password = password_for(method).to_owned();
 
     let server = Server::new(&config::Server {
-        local_addr: Addr::Socket(server_addr),
-        password: password.to_owned(),
+        local_addr: server_addr,
+        password: password.clone(),
         method,
-        transport: Transport::Packet,
+        mode: Mode::UdpOnly,
     })?;
-
-    let serve_fut = pin!(async {
-        drop(port);
-        server.serve().await
-    });
-
-    let check_fut = async {
-        let sock = bind_connected_client(server_addr).await?;
-        let mut sip = Client::from_key(&key)?;
-        let mut recv_buf = vec![0u8; 65_536];
-
-        for (idx, size) in [0usize, 1, 1400, 16_384, 32_000].into_iter().enumerate() {
-            let payload: Vec<u8> = (0..size).map(|i| ((i + idx) % 251) as u8).collect();
-            let wire = match &mut sip {
-                Some(client) => client.seal(&target, &payload)?,
-                None => legacy::seal(&key, &target, &payload)?,
-            };
-
-            sock.send(&wire).await?;
-            let n = sock.recv(&mut recv_buf).await?;
-            let (_, decoded) = match &mut sip {
-                Some(client) => client.open(&recv_buf[..n])?,
-                None => legacy::open(&key, &recv_buf[..n])?,
-            };
-            assert_eq!(&decoded[..], &payload[..]);
-        }
-
-        // Also test Domain("127.0.0.1", port) target path through UDP relay.
-        let domain_target = Address::Domain("127.0.0.1".to_owned(), echo_addr.port());
-        let wire = match &mut sip {
-            Some(client) => client.seal(&domain_target, b"domain-echo")?,
-            None => legacy::seal(&key, &domain_target, b"domain-echo")?,
-        };
-        sock.send(&wire).await?;
-        let n = sock.recv(&mut recv_buf).await?;
-        let (_, decoded) = match &mut sip {
-            Some(client) => client.open(&recv_buf[..n])?,
-            None => legacy::open(&key, &recv_buf[..n])?,
-        };
-        assert_eq!(&decoded[..], b"domain-echo");
-
-        Ok::<(), io::Error>(())
-    };
-
-    match select(serve_fut, pin!(check_fut)).await {
-        Either::Right((res, _)) => res,
-        Either::Left((res, _)) => res.and_then(|()| Err(io::Error::other("server stopped early"))),
-    }
+    let client = Client::new(&config::Client {
+        local_addr: client_addr,
+        server_addr,
+        password,
+        method,
+        mode: Mode::UdpOnly,
+        udp_associate_addr: None,
+    })?;
+    Ok((srv_port, cli_port, server, client, client_addr))
 }
 
-async fn bind_connected_client(server_addr: SocketAddr) -> io::Result<UdpSocket> {
-    // Yield once so the pinned server future binds its UDP socket first.
-    awak::time::delay_for(Duration::from_millis(5)).await;
+fn bind_local_udp(peer: SocketAddr) -> io::Result<UdpSocket> {
     let sock = UdpSocket::bind(SocketAddr::from(LOOPBACK))?;
-    sock.connect(server_addr)?;
+    sock.connect(peer)?;
     Ok(sock)
 }

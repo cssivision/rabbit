@@ -3,8 +3,7 @@ use std::future::Future;
 use std::io;
 use std::net::SocketAddr;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, LazyLock};
+use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
@@ -15,7 +14,7 @@ use bytes::Bytes;
 use futures_util::Stream;
 use futures_util::stream::FuturesUnordered;
 
-use super::{Codec, MAX_PAYLOAD, RECV_SIZE};
+use super::{AtomicInstant, Codec, MAX_PAYLOAD, RECV_SIZE};
 use crate::addr::Address;
 use crate::cipher::Key;
 use crate::net::{bind_udp, open_udp_upstream};
@@ -23,8 +22,6 @@ use crate::{CHECK_INTERVAL, IDLE_TIMEOUT};
 
 const MAX_BATCH_PACKETS: usize = 64;
 const MAX_PENDING_PACKETS: usize = 64;
-
-static EPOCH: LazyLock<Instant> = LazyLock::new(Instant::now);
 
 type ResolveFuture = Pin<Box<dyn Future<Output = (FlowKey, io::Result<SocketAddr>)> + Send>>;
 
@@ -39,29 +36,6 @@ struct FlowKey {
     peer: SocketAddr,
     target: Address,
     session_id: u64,
-}
-
-/// Lock-free monotonic timestamp shared between `Relay` and per-session reply tasks.
-#[derive(Clone)]
-struct AtomicInstant(Arc<AtomicU64>);
-
-impl AtomicInstant {
-    fn new(now: Instant) -> Self {
-        Self(Arc::new(AtomicU64::new(Self::encode(now))))
-    }
-
-    fn update(&self, now: Instant) {
-        self.0.store(Self::encode(now), Ordering::Relaxed);
-    }
-
-    fn get(&self) -> Instant {
-        *EPOCH + Duration::from_millis(self.0.load(Ordering::Relaxed))
-    }
-
-    fn encode(now: Instant) -> u64 {
-        let base = *EPOCH;
-        now.saturating_duration_since(base).as_millis() as u64
-    }
 }
 
 /// Per-flow session state owned by `Relay`.

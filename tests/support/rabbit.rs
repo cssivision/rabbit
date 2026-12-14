@@ -11,15 +11,16 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use rabbit::addr::Address;
-use rabbit::cipher::{Key, Method};
-use rabbit::udp::legacy;
-use rabbit::udp::sip022::Client;
+use rabbit::cipher::Method;
 
-use crate::support::{LOOPBACK, method_name, password_for, reserve_both, reserve_tcp, reserve_udp};
+use crate::support::{
+    LOOPBACK, method_name, password_for, reserve_both, reserve_tcp, reserve_udp, socks5_udp_pack,
+    socks5_udp_unpack,
+};
 
-/// Spawned `rabbit` child process with an isolated temporary config directory.
+/// Spawned `rabbit` child process running both `[[server]]` and `[[client]]` in an isolated config dir.
 pub struct RabbitProc {
-    pub client_addr: Option<SocketAddr>,
+    pub client_addr: SocketAddr,
     pub server_addr: SocketAddr,
     child: Child,
     dir: PathBuf,
@@ -33,23 +34,10 @@ impl RabbitProc {
         let server_res = reserve_tcp()?;
         let client_addr = client_res.local_addr()?;
         let server_addr = server_res.local_addr()?;
-        let method_str = method_name(method);
-        let password = password_for(method);
+        let config = render_config(server_addr, client_addr, method, "tcp_only");
 
-        let config = format!(
-            "[[server]]\n\
-             local_addr = \"{server_addr}\"\n\
-             password = \"{password}\"\n\
-             method = \"{method_str}\"\n\
-             transport = \"stream\"\n\n\
-             [[client]]\n\
-             local_addr = \"{client_addr}\"\n\
-             server_addr = \"{server_addr}\"\n\
-             password = \"{password}\"\n\
-             method = \"{method_str}\"\n"
-        );
         drop((client_res, server_res));
-        let mut proc = Self::spawn(dir, Some(client_addr), server_addr, &config, workers)?;
+        let mut proc = Self::spawn(dir, client_addr, server_addr, &config, workers)?;
         proc.wait_tcp_ready(server_addr)?;
         proc.wait_tcp_ready(client_addr)?;
         Ok(proc)
@@ -61,21 +49,15 @@ impl RabbitProc {
         workers: Option<usize>,
     ) -> io::Result<Self> {
         let dir = temp_dir("udp")?;
+        let client_res = reserve_udp()?;
         let server_res = reserve_udp()?;
+        let client_addr = client_res.local_addr()?;
         let server_addr = server_res.local_addr()?;
-        let method_str = method_name(method);
-        let password = password_for(method);
+        let config = render_config(server_addr, client_addr, method, "udp_only");
 
-        let config = format!(
-            "[[server]]\n\
-             local_addr = \"{server_addr}\"\n\
-             password = \"{password}\"\n\
-             method = \"{method_str}\"\n\
-             transport = \"packet\"\n"
-        );
-        drop(server_res);
-        let mut proc = Self::spawn(dir, None, server_addr, &config, workers)?;
-        proc.wait_udp_ready(method, probe_echo)?;
+        drop((client_res, server_res));
+        let mut proc = Self::spawn(dir, client_addr, server_addr, &config, workers)?;
+        proc.wait_udp_ready(probe_echo)?;
         Ok(proc)
     }
 
@@ -85,29 +67,15 @@ impl RabbitProc {
         workers: Option<usize>,
     ) -> io::Result<Self> {
         let dir = temp_dir("both")?;
-        let (res_tcp, res_udp, server_addr) = reserve_both()?;
-        let client_res = reserve_tcp()?;
-        let client_addr = client_res.local_addr()?;
-        let method_str = method_name(method);
-        let password = password_for(method);
+        let (srv_tcp, srv_udp, server_addr) = reserve_both()?;
+        let (cli_tcp, cli_udp, client_addr) = reserve_both()?;
+        let config = render_config(server_addr, client_addr, method, "tcp_and_udp");
 
-        let config = format!(
-            "[[server]]\n\
-             local_addr = \"{server_addr}\"\n\
-             password = \"{password}\"\n\
-             method = \"{method_str}\"\n\
-             transport = \"both\"\n\n\
-             [[client]]\n\
-             local_addr = \"{client_addr}\"\n\
-             server_addr = \"{server_addr}\"\n\
-             password = \"{password}\"\n\
-             method = \"{method_str}\"\n"
-        );
-        drop((res_tcp, res_udp, client_res));
-        let mut proc = Self::spawn(dir, Some(client_addr), server_addr, &config, workers)?;
+        drop((srv_tcp, srv_udp, cli_tcp, cli_udp));
+        let mut proc = Self::spawn(dir, client_addr, server_addr, &config, workers)?;
         proc.wait_tcp_ready(server_addr)?;
         proc.wait_tcp_ready(client_addr)?;
-        proc.wait_udp_ready(method, probe_echo)?;
+        proc.wait_udp_ready(probe_echo)?;
         Ok(proc)
     }
 
@@ -117,7 +85,7 @@ impl RabbitProc {
 
     fn spawn(
         dir: PathBuf,
-        client_addr: Option<SocketAddr>,
+        client_addr: SocketAddr,
         server_addr: SocketAddr,
         config: &str,
         workers: Option<usize>,
@@ -162,12 +130,11 @@ impl RabbitProc {
         }
     }
 
-    fn wait_udp_ready(&mut self, method: Method, probe_echo: SocketAddr) -> io::Result<()> {
-        let key = Key::new(method, password_for(method))?;
-        let mut sip = Client::from_key(&key)?;
+    fn wait_udp_ready(&mut self, probe_echo: SocketAddr) -> io::Result<()> {
         let target = Address::Socket(probe_echo);
+        let probe = socks5_udp_pack(&target, b"ready");
         let sock = UdpSocket::bind(LOOPBACK)?;
-        sock.connect(self.server_addr)?;
+        sock.connect(self.client_addr)?;
         sock.set_read_timeout(Some(Duration::from_millis(50)))?;
 
         let mut buf = [0u8; 256];
@@ -176,23 +143,15 @@ impl RabbitProc {
             if let Some(status) = self.child.try_wait()? {
                 return Err(self.start_error(format!("rabbit exited: {status}")));
             }
-            let wire = match &mut sip {
-                Some(client) => client.seal(&target, b"ready")?,
-                None => legacy::seal(&key, &target, b"ready")?,
-            };
-            let _ = sock.send(&wire);
-            if let Ok(n) = sock.recv(&mut buf) {
-                let decoded = match &mut sip {
-                    Some(client) => client.open(&buf[..n]),
-                    None => legacy::open(&key, &buf[..n]),
-                };
-                if decoded.is_ok_and(|(_, p)| &p[..] == b"ready") {
-                    return Ok(());
-                }
+            let _ = sock.send(&probe);
+            if let Ok(n) = sock.recv(&mut buf)
+                && socks5_udp_unpack(&buf[..n]).is_ok_and(|(_, p)| p == b"ready")
+            {
+                return Ok(());
             }
             if Instant::now() >= deadline {
                 return Err(
-                    self.start_error(format!("timed out waiting for UDP {}", self.server_addr))
+                    self.start_error(format!("timed out waiting for UDP {}", self.client_addr))
                 );
             }
         }
@@ -214,6 +173,29 @@ impl Drop for RabbitProc {
         let _ = self.child.wait();
         let _ = fs::remove_dir_all(&self.dir);
     }
+}
+
+fn render_config(
+    server_addr: SocketAddr,
+    client_addr: SocketAddr,
+    method: Method,
+    mode: &str,
+) -> String {
+    let method_str = method_name(method);
+    let password = password_for(method);
+    format!(
+        "[[server]]\n\
+         local_addr = \"{server_addr}\"\n\
+         password = \"{password}\"\n\
+         method = \"{method_str}\"\n\
+         mode = \"{mode}\"\n\n\
+         [[client]]\n\
+         local_addr = \"{client_addr}\"\n\
+         server_addr = \"{server_addr}\"\n\
+         password = \"{password}\"\n\
+         method = \"{method_str}\"\n\
+         mode = \"{mode}\"\n"
+    )
 }
 
 fn temp_dir(label: &str) -> io::Result<PathBuf> {

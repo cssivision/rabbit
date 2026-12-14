@@ -4,11 +4,11 @@ pub mod cipher;
 pub mod client;
 pub mod config;
 pub mod server;
-pub mod udp;
 
 mod net;
 mod resolver;
 mod tcp;
+mod udp;
 
 use std::time::Duration;
 

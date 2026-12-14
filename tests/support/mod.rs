@@ -1,17 +1,16 @@
 #![allow(dead_code)]
 
-use std::fs;
 use std::io;
 use std::net::{
     Ipv4Addr, SocketAddr, SocketAddrV4, TcpListener as StdTcpListener, UdpSocket as StdUdpSocket,
 };
-use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 
 use awak::net::{TcpListener, TcpStream};
 use futures_util::io::BufReader;
 use futures_util::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use rabbit::addr::Address;
 use rabbit::cipher::Method;
 use socket2::{Domain, Protocol, SockRef, Socket, Type};
 
@@ -156,30 +155,6 @@ pub fn reserve_both() -> io::Result<(ReservedPort, ReservedPort, SocketAddr)> {
     }
 }
 
-/// Temporary Unix domain socket path cleaned up on drop.
-pub struct TempUnixPath(PathBuf);
-
-impl TempUnixPath {
-    pub fn new(label: &str) -> Self {
-        static NEXT: AtomicU64 = AtomicU64::new(0);
-        let id = NEXT.fetch_add(1, Ordering::Relaxed);
-        let path =
-            std::env::temp_dir().join(format!("rabbit-{label}-{}-{id}.sock", std::process::id()));
-        let _ = fs::remove_file(&path);
-        Self(path)
-    }
-
-    pub fn path(&self) -> &Path {
-        &self.0
-    }
-}
-
-impl Drop for TempUnixPath {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.0);
-    }
-}
-
 /// Background synchronous UDP echo peer on loopback; replies with the 2-byte big-endian peer port
 /// when sent `b"what-port"`, and echoes the payload verbatim otherwise.
 pub struct UdpEcho {
@@ -244,6 +219,55 @@ where
     client.read_exact(&mut reply).await?;
     assert_eq!(reply[..4], [5, 0, 0, 1]);
     Ok(())
+}
+
+pub async fn socks5_udp_associate<S>(client: &mut S) -> io::Result<SocketAddr>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    client.write_all(&[5, 1, 0]).await?;
+    let mut greeting = [0; 2];
+    client.read_exact(&mut greeting).await?;
+    assert_eq!(greeting, [5, 0]);
+
+    client.write_all(&[5, 3, 0, 1, 0, 0, 0, 0, 0, 0]).await?;
+    let mut head = [0; 3];
+    client.read_exact(&mut head).await?;
+    assert_eq!(head[0], 5);
+    assert_eq!(head[2], 0);
+    let (_, bnd) = Address::read(client).await?;
+    if head[1] != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            format!("SOCKS5 UDP associate rejected with reply {:#x}", head[1]),
+        ));
+    }
+    match bnd {
+        Address::Socket(addr) => Ok(addr),
+        Address::Domain(host, port) => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("expected socket BND.ADDR, got {host}:{port}"),
+        )),
+    }
+}
+
+pub fn socks5_udp_pack(target: &Address, payload: &[u8]) -> Vec<u8> {
+    let mut pkt = Vec::with_capacity(3 + target.encoded_len() + payload.len());
+    pkt.extend_from_slice(&[0, 0, 0]);
+    target.encode(&mut pkt);
+    pkt.extend_from_slice(payload);
+    pkt
+}
+
+pub fn socks5_udp_unpack(packet: &[u8]) -> io::Result<(Address, &[u8])> {
+    let [0, 0, 0, rest @ ..] = packet else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid SOCKS5 UDP header",
+        ));
+    };
+    let (consumed, addr) = Address::decode(rest)?;
+    Ok((addr, &rest[consumed..]))
 }
 
 pub async fn check_headers<S>(reader: &mut BufReader<S>, expected_start: &str) -> io::Result<()>

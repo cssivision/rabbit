@@ -14,15 +14,10 @@ password = "cCOgj5XnbkAoGKhaT/qBqA=="
 method = "2022-blake3-aes-128-gcm"
 
 [[server]]
-local_addr = "temp.sock"
-password = "password"
-method = "aes-128-cfb"
-
-[[server]]
 local_addr = "127.0.0.1:9006"
 password = "password"
 method = "aes-128-cfb"
-transport = "packet"
+mode = "udp_only"
 
 [[client]]
 local_addr = "127.0.0.1:6009"
@@ -41,9 +36,4 @@ local_addr = "127.0.0.1:6011"
 server_addr = "127.0.0.1:9008"
 password = "cCOgj5XnbkAoGKhaT/qBqA=="
 method = "2022-blake3-aes-128-gcm"
-
-[[client]]
-local_addr = "temp.sock"
-server_addr = "127.0.0.1:9006"
-password = "password"
-method = "aes-128-cfb"
+mode = "tcp_and_udp"

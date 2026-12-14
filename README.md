@@ -13,28 +13,34 @@ config.toml
 local_addr = "127.0.0.1:9006"
 password = "password"
 method = "aes-128-cfb"
-
-[[server]]
-local_addr = "temp.sock"
-password = "password"
-method = "aes-128-cfb"
 ```
 
 ## UDP
 
-A `transport = "packet"` entry relays UDP datagrams instead of streams:
+Both `[[server]]` and `[[client]]` accept `mode = "tcp_only"` (TCP streams,
+the default), `"udp_only"` (UDP datagrams), or `"tcp_and_udp"` (TCP and UDP on
+the same socket address):
 
 ```toml
 [[server]]
 local_addr = "127.0.0.1:19030"
 password = "AAAAAAAAAAAAAAAAAAAAAA=="
 method = "2022-blake3-aes-128-gcm"
-transport = "packet"
+mode = "tcp_and_udp"
+
+[[client]]
+local_addr = "127.0.0.1:1080"
+server_addr = "127.0.0.1:19030"
+password = "AAAAAAAAAAAAAAAAAAAAAA=="
+method = "2022-blake3-aes-128-gcm"
+mode = "tcp_and_udp"
 ```
 
-Clients are configured with `[[client]]` sections; on servers `transport`
-accepts `"stream"` (TCP streams and Unix domain sockets), `"packet"` (UDP
-datagrams) or `"both"`; it defaults to `"stream"`.
+On clients with `mode = "tcp_and_udp"`, the local SOCKS5 listener handles RFC
+1928 `UDP ASSOCIATE` (`0x03`) alongside `CONNECT` (`0x01`), advertising
+`local_addr` by default (or `udp_associate_addr = "0.0.0.0:2080"` when external
+NAT / port-forwarding remaps the UDP port). `mode = "udp_only"` runs the
+SOCKS5 UDP datagram relay standalone.
 
 The UDP wire format follows the shadowsocks specification:
 
