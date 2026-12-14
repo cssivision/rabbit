@@ -2,7 +2,8 @@
 
 use std::io;
 use std::net::{
-    Ipv4Addr, SocketAddr, SocketAddrV4, TcpListener as StdTcpListener, UdpSocket as StdUdpSocket,
+    Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, TcpListener as StdTcpListener,
+    UdpSocket as StdUdpSocket,
 };
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
@@ -15,6 +16,7 @@ use rabbit::cipher::Method;
 use socket2::{Domain, Protocol, SockRef, Socket, Type};
 
 pub const LOOPBACK: (Ipv4Addr, u16) = (Ipv4Addr::LOCALHOST, 0);
+pub const LOOPBACK_V6: (Ipv6Addr, u16) = (Ipv6Addr::LOCALHOST, 0);
 pub const PSK_16_B64: &str = "cCOgj5XnbkAoGKhaT/qBqA==";
 pub const PSK_32_B64: &str = "cCOgj5XnbkAoGKhaT/qBqHBj6I+V525AKBioWF/+gag=";
 
@@ -89,6 +91,17 @@ pub fn bind_tcp_listener() -> io::Result<(TcpListener, SocketAddrV4)> {
     Ok((listener, addr))
 }
 
+pub fn bind_tcp_listener_v6() -> io::Result<(TcpListener, SocketAddr)> {
+    let socket = Socket::new(Domain::IPV6, Type::STREAM, Some(Protocol::TCP))?;
+    socket.set_reuse_address(true)?;
+    socket.set_nonblocking(true)?;
+    socket.bind(&SocketAddr::from(LOOPBACK_V6).into())?;
+    socket.listen(128)?;
+    let listener = TcpListener::from_std(socket.into())?;
+    let addr = listener.local_addr()?;
+    Ok((listener, addr))
+}
+
 /// Reserved loopback address whose port was verified unused and closed immediately so
 /// concurrent `Command::spawn` (`fork`+`exec`) in other test threads cannot inherit the FD.
 pub struct ReservedPort(SocketAddr);
@@ -155,6 +168,27 @@ pub fn reserve_both() -> io::Result<(ReservedPort, ReservedPort, SocketAddr)> {
     }
 }
 
+pub fn reserve_dual_stack() -> io::Result<(ReservedPort, SocketAddr)> {
+    for _ in 0..1024 {
+        let port = next_candidate_port();
+        let addr = SocketAddr::from((Ipv6Addr::UNSPECIFIED, port));
+        let tcp = Socket::new(Domain::IPV6, Type::STREAM, Some(Protocol::TCP))?;
+        tcp.set_only_v6(false)?;
+        if tcp.bind(&addr.into()).is_err() {
+            continue;
+        }
+        let udp = Socket::new(Domain::IPV6, Type::DGRAM, Some(Protocol::UDP))?;
+        udp.set_only_v6(false)?;
+        if udp.bind(&addr.into()).is_ok() {
+            return Ok((ReservedPort(addr), addr));
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AddrInUse,
+        "failed to reserve dual-stack port",
+    ))
+}
+
 /// Background synchronous UDP echo peer on loopback; replies with the 2-byte big-endian peer port
 /// when sent `b"what-port"`, and echoes the payload verbatim otherwise.
 pub struct UdpEcho {
@@ -165,7 +199,15 @@ pub struct UdpEcho {
 
 impl UdpEcho {
     pub fn start() -> io::Result<Self> {
-        let sock = StdUdpSocket::bind(LOOPBACK)?;
+        Self::start_on(LOOPBACK.into())
+    }
+
+    pub fn start_v6() -> io::Result<Self> {
+        Self::start_on(LOOPBACK_V6.into())
+    }
+
+    fn start_on(bind_addr: SocketAddr) -> io::Result<Self> {
+        let sock = StdUdpSocket::bind(bind_addr)?;
         let sock_ref = SockRef::from(&sock);
         let _ = sock_ref.set_recv_buffer_size(4 * 1024 * 1024);
         let _ = sock_ref.set_send_buffer_size(4 * 1024 * 1024);
@@ -193,7 +235,12 @@ impl UdpEcho {
 
 impl Drop for UdpEcho {
     fn drop(&mut self) {
-        if let Ok(sock) = StdUdpSocket::bind(LOOPBACK) {
+        let local: SocketAddr = if self.stop_addr.is_ipv4() {
+            LOOPBACK.into()
+        } else {
+            LOOPBACK_V6.into()
+        };
+        if let Ok(sock) = StdUdpSocket::bind(local) {
             let _ = sock.send_to(b"__stop__", self.stop_addr);
         }
         if let Some(handle) = self.handle.take() {
@@ -202,7 +249,7 @@ impl Drop for UdpEcho {
     }
 }
 
-pub async fn socks5_connect<S>(client: &mut S, target_addr: SocketAddrV4) -> io::Result<()>
+pub async fn socks5_connect<S>(client: &mut S, target_addr: impl Into<SocketAddr>) -> io::Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
@@ -211,13 +258,17 @@ where
     client.read_exact(&mut greeting).await?;
     assert_eq!(greeting, [5, 0]);
 
-    let mut request = [5, 1, 0, 1, 0, 0, 0, 0, 0, 0];
-    request[4..8].copy_from_slice(&target_addr.ip().octets());
-    request[8..].copy_from_slice(&target_addr.port().to_be_bytes());
+    let target = Address::Socket(target_addr.into());
+    let mut request = Vec::with_capacity(3 + target.encoded_len());
+    request.extend_from_slice(&[5, 1, 0]);
+    target.encode(&mut request);
     client.write_all(&request).await?;
-    let mut reply = [0; 10];
-    client.read_exact(&mut reply).await?;
-    assert_eq!(reply[..4], [5, 0, 0, 1]);
+
+    let mut head = [0; 3];
+    client.read_exact(&mut head).await?;
+    assert_eq!(head, [5, 0, 0]);
+    let (_, bnd) = Address::read(client).await?;
+    assert_eq!(bnd, target);
     Ok(())
 }
 
@@ -317,11 +368,12 @@ pub async fn serve_http_echo(
 
 pub async fn send_http_request(
     mut client: TcpStream,
-    target_addr: SocketAddrV4,
+    target_addr: impl Into<SocketAddr>,
     via_socks5: bool,
     upload: &[u8],
     download: &[u8],
 ) -> io::Result<()> {
+    let target_addr = target_addr.into();
     let path = if via_socks5 {
         socks5_connect(&mut client, target_addr).await?;
         "/echo".to_owned()

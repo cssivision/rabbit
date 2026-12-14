@@ -9,6 +9,9 @@ pub(crate) const SOCKET_BUF_SIZE: usize = 4 * 1024 * 1024;
 
 fn bind_raw_socket(addr: SocketAddr, ty: Type, protocol: Protocol) -> io::Result<Socket> {
     let socket = Socket::new(Domain::for_address(addr), ty, Some(protocol))?;
+    if addr.is_ipv6() && addr.ip().is_unspecified() {
+        socket.set_only_v6(false)?;
+    }
     socket.set_reuse_address(true)?;
     #[cfg(all(
         unix,
@@ -46,4 +49,16 @@ pub(crate) fn open_udp_upstream(target: SocketAddr) -> io::Result<UdpSocket> {
     let socket = UdpSocket::from_std(std_sock)?;
     socket.connect(target)?;
     Ok(socket)
+}
+
+/// Bind an unconnected dual-stack (`IPV6_V6ONLY = false`) upstream UDP socket for Full-Cone NAT.
+pub(crate) fn bind_udp_upstream() -> io::Result<UdpSocket> {
+    let socket = Socket::new(Domain::IPV6, Type::DGRAM, Some(Protocol::UDP))?;
+    socket.set_only_v6(false)?;
+    socket.set_nonblocking(true)?;
+    let _ = socket.set_recv_buffer_size(SOCKET_BUF_SIZE);
+    let _ = socket.set_send_buffer_size(SOCKET_BUF_SIZE);
+    let addr = SocketAddr::from(([0u16; 8], 0));
+    socket.bind(&addr.into())?;
+    UdpSocket::from_std(socket.into())
 }

@@ -1,5 +1,5 @@
 use std::io;
-use std::net::SocketAddr;
+use std::net::{Ipv4Addr, SocketAddr};
 use std::time::Duration;
 
 use awak::net::TcpStream;
@@ -29,6 +29,16 @@ pub(super) async fn serve(
     dialer: Dialer,
     udp_addr: Option<SocketAddr>,
 ) -> io::Result<()> {
+    let udp_addr = udp_addr.map(|addr| match addr {
+        SocketAddr::V6(v6) if v6.ip().is_unspecified() => match socket.local_addr() {
+            Ok(local) if local.ip().to_canonical().is_ipv4() => {
+                SocketAddr::from((Ipv4Addr::UNSPECIFIED, v6.port()))
+            }
+            _ => addr,
+        },
+        _ => addr,
+    });
+
     match handshake(&mut socket, udp_addr).await? {
         Command::Connect(target) => {
             log::debug!("socks5 proxy to {}", target);

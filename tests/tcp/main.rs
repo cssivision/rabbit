@@ -4,7 +4,7 @@ mod rabbit_proc;
 mod support;
 
 use std::io;
-use std::net::{SocketAddr, SocketAddrV4};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::pin::pin;
 use std::time::Duration;
 
@@ -21,8 +21,9 @@ use rabbit_proc::RabbitProc;
 use rand::{Rng, SeedableRng, rngs::StdRng};
 
 use support::{
-    METHODS, bind_tcp_listener, check_headers, check_payload, password_for, reserve_tcp,
-    send_http_request, serve_http_echo, socks5_connect, socks5_udp_associate,
+    METHODS, bind_tcp_listener, bind_tcp_listener_v6, check_headers, check_payload, password_for,
+    reserve_dual_stack, reserve_tcp, send_http_request, serve_http_echo, socks5_connect,
+    socks5_udp_associate,
 };
 
 const SMOKE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -328,7 +329,9 @@ fn tcp_only_listener_rejects_udp_associate() {
 
             match select(client_fut, pin!(check_fut)).await {
                 Either::Right((res, _)) => res,
-                Either::Left(_) => Err(io::Error::other("service exited unexpectedly")),
+                Either::Left((res, _)) => Err(io::Error::other(format!(
+                    "service exited unexpectedly: {res:?}"
+                ))),
             }
         })
         .await?
@@ -470,9 +473,10 @@ async fn run_relay(
 
 async fn connect_tunnel(
     local_addr: SocketAddr,
-    target_addr: SocketAddrV4,
+    target_addr: impl Into<SocketAddr>,
     frontend: Frontend,
 ) -> io::Result<BufReader<TcpStream>> {
+    let target_addr = target_addr.into();
     let mut socket = TcpStream::connect(local_addr).await?;
     match frontend {
         Frontend::Http => {
@@ -487,6 +491,97 @@ async fn connect_tunnel(
             Ok(BufReader::new(socket))
         }
     }
+}
+
+#[test]
+fn ipv6_and_dual_stack_tcp_relay() {
+    awak::block_on(timeout(SMOKE_TIMEOUT, async {
+        let method = Method::Blake3Aes128Gcm;
+        let password = password_for(method).to_owned();
+        let (srv_res, srv_bind) = reserve_dual_stack()?;
+        let (cli_res, cli_bind) = reserve_dual_stack()?;
+        let srv_v6 = SocketAddr::from((Ipv6Addr::LOCALHOST, srv_bind.port()));
+        let cli_v6 = SocketAddr::from((Ipv6Addr::LOCALHOST, cli_bind.port()));
+        let cli_v4 = SocketAddr::from((Ipv4Addr::LOCALHOST, cli_bind.port()));
+
+        let server = Server::new(&config::Server {
+            local_addr: srv_bind,
+            password: password.clone(),
+            method,
+            mode: Mode::TcpOnly,
+        })?;
+        let client = Client::new(&config::Client {
+            local_addr: cli_bind,
+            server_addr: srv_v6,
+            password,
+            method,
+            mode: Mode::TcpOnly,
+            udp_associate_addr: None,
+        })?;
+
+        let srv_fut = pin!(async {
+            drop(srv_res);
+            server.serve().await
+        });
+        let cli_fut = pin!(async {
+            drop(cli_res);
+            client.serve().await
+        });
+        let services = select(srv_fut, cli_fut);
+
+        let check_fut = async {
+            awak::time::delay_for(Duration::from_millis(15)).await;
+            let upload = b"ipv6-upload-payload";
+            let download = b"ipv6-download-payload";
+
+            // 1. IPv6 HTTP forward proxy -> IPv6 upstream.
+            let (listener_v6, target_v6) = bind_tcp_listener_v6()?;
+            try_join(serve_http_echo(listener_v6, upload, download), async {
+                let conn = TcpStream::connect(cli_v6).await?;
+                send_http_request(conn, target_v6, false, upload, download).await
+            })
+            .await?;
+
+            // 2. IPv6 SOCKS5 CONNECT (ATYP_IPV6) -> IPv6 upstream.
+            let (listener_v6, target_v6) = bind_tcp_listener_v6()?;
+            try_join(serve_http_echo(listener_v6, upload, download), async {
+                let conn = TcpStream::connect(cli_v6).await?;
+                send_http_request(conn, target_v6, true, upload, download).await
+            })
+            .await?;
+
+            // 3. IPv6 HTTP CONNECT tunnel (`CONNECT [::1]:port`) -> IPv6 upstream.
+            let (listener_v6, target_v6) = bind_tcp_listener_v6()?;
+            try_join(
+                async {
+                    let (sock, _) = listener_v6.accept().await?;
+                    exchange_duplex(BufReader::new(sock), download, upload).await
+                },
+                async {
+                    let tunnel = connect_tunnel(cli_v6, target_v6, Frontend::Http).await?;
+                    exchange_duplex(tunnel, upload, download).await
+                },
+            )
+            .await?;
+
+            // 4. Dual-stack listener (`[::]:port`) also accepts IPv4 clients (`127.0.0.1:port`).
+            let (listener_v4, target_v4) = bind_tcp_listener()?;
+            try_join(serve_http_echo(listener_v4, upload, download), async {
+                let conn = TcpStream::connect(cli_v4).await?;
+                send_http_request(conn, target_v4, true, upload, download).await
+            })
+            .await?;
+
+            Ok::<(), io::Error>(())
+        };
+
+        match select(services, pin!(check_fut)).await {
+            Either::Right((res, _)) => res,
+            Either::Left(_) => Err(io::Error::other("service exited early")),
+        }
+    }))
+    .unwrap()
+    .unwrap();
 }
 
 async fn exchange_duplex(

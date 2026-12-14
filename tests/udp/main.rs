@@ -4,7 +4,7 @@ mod rabbit_proc;
 mod support;
 
 use std::io;
-use std::net::{SocketAddr, SocketAddrV4};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4};
 use std::pin::pin;
 use std::time::Duration;
 
@@ -20,9 +20,9 @@ use rabbit_proc::RabbitProc;
 use rand::{Rng, SeedableRng, rngs::StdRng};
 
 use support::{
-    LOOPBACK, METHODS, UdpEcho, bind_tcp_listener, password_for, reserve_both, reserve_tcp,
-    reserve_udp, send_http_request, serve_http_echo, socks5_udp_associate, socks5_udp_pack,
-    socks5_udp_unpack,
+    LOOPBACK, LOOPBACK_V6, METHODS, UdpEcho, bind_tcp_listener, password_for, reserve_both,
+    reserve_dual_stack, reserve_tcp, reserve_udp, send_http_request, serve_http_echo,
+    socks5_udp_associate, socks5_udp_pack, socks5_udp_unpack,
 };
 
 const TEST_TIMEOUT: Duration = Duration::from_secs(15);
@@ -30,7 +30,9 @@ const TEST_TIMEOUT: Duration = Duration::from_secs(15);
 #[test]
 fn udp_relay_across_cipher_families_and_isolates_peers() {
     let echo = UdpEcho::start().unwrap();
+    let echo_2 = UdpEcho::start().unwrap();
     let target = Address::Socket(echo.addr);
+    let target_2 = Address::Socket(echo_2.addr);
     let domain_target = Address::Domain("127.0.0.1".to_owned(), echo.addr.port());
 
     for &method in METHODS {
@@ -98,8 +100,10 @@ fn udp_relay_across_cipher_families_and_isolates_peers() {
                 assert_eq!(source, target);
                 assert_eq!(decoded, b"domain-echo");
 
-                // Distinct local UDP peers get isolated upstream sockets on the server.
+                // Distinct local UDP peers get isolated upstream sockets, while a single peer
+                // reuses the same Full-Cone NAT port across distinct upstream targets.
                 let probe = socks5_udp_pack(&target, b"what-port");
+                let probe_2 = socks5_udp_pack(&target_2, b"what-port");
                 sock_a.send(&probe).await?;
                 sock_b.send(&probe).await?;
                 let na = sock_a.recv(&mut recv_buf).await?;
@@ -109,6 +113,15 @@ fn udp_relay_across_cipher_families_and_isolates_peers() {
                 assert_eq!(port_a.len(), 2);
                 assert_eq!(port_b.len(), 2);
                 assert_ne!(port_a, port_b, "{method:?} shared upstream UDP port");
+
+                sock_a.send(&probe_2).await?;
+                let na_2 = sock_a.recv(&mut recv_buf).await?;
+                let (src_2, port_a_2) = socks5_udp_unpack(&recv_buf[..na_2])?;
+                assert_eq!(src_2, target_2);
+                assert_eq!(
+                    port_a, port_a_2,
+                    "{method:?} allocated multiple ports for one session"
+                );
 
                 Ok::<(), io::Error>(())
             };
@@ -571,7 +584,103 @@ fn setup_udp_pair(
 }
 
 fn bind_local_udp(peer: SocketAddr) -> io::Result<UdpSocket> {
-    let sock = UdpSocket::bind(SocketAddr::from(LOOPBACK))?;
+    let local = if peer.is_ipv4() {
+        SocketAddr::from(LOOPBACK)
+    } else {
+        SocketAddr::from(LOOPBACK_V6)
+    };
+    let sock = UdpSocket::bind(local)?;
     sock.connect(peer)?;
     Ok(sock)
+}
+
+#[test]
+fn ipv6_and_dual_stack_udp_relay_and_associate() {
+    let echo_v6 = UdpEcho::start_v6().unwrap();
+    let echo_v4 = UdpEcho::start().unwrap();
+    let target_v6 = Address::Socket(echo_v6.addr);
+    let target_v4 = Address::Socket(echo_v4.addr);
+
+    awak::block_on(timeout(TEST_TIMEOUT, async {
+        let method = Method::Blake3Aes128Gcm;
+        let password = password_for(method).to_owned();
+        let (srv_res, srv_bind) = reserve_dual_stack()?;
+        let (cli_res, cli_bind) = reserve_dual_stack()?;
+        let srv_v6 = SocketAddr::from((Ipv6Addr::LOCALHOST, srv_bind.port()));
+        let cli_v6 = SocketAddr::from((Ipv6Addr::LOCALHOST, cli_bind.port()));
+        let cli_v4 = SocketAddr::from((Ipv4Addr::LOCALHOST, cli_bind.port()));
+
+        let server = Server::new(&config::Server {
+            local_addr: srv_bind,
+            password: password.clone(),
+            method,
+            mode: Mode::UdpOnly,
+        })?;
+        let client = Client::new(&config::Client {
+            local_addr: cli_bind,
+            server_addr: srv_v6,
+            password,
+            method,
+            mode: Mode::TcpAndUdp,
+            udp_associate_addr: None,
+        })?;
+
+        let srv_fut = pin!(async {
+            drop(srv_res);
+            server.serve().await
+        });
+        let cli_fut = pin!(async {
+            drop(cli_res);
+            client.serve().await
+        });
+        let services = select(srv_fut, cli_fut);
+
+        let check_fut = async {
+            awak::time::delay_for(Duration::from_millis(15)).await;
+            let mut buf = vec![0u8; 4096];
+
+            // 1. IPv6 SOCKS5 control connection receives ATYP_IPV6 `[::]:port` and relays both V6 and V4 targets.
+            let mut ctrl_v6 = TcpStream::connect(cli_v6).await?;
+            let bnd_v6 = socks5_udp_associate(&mut ctrl_v6).await?;
+            assert_eq!(
+                bnd_v6,
+                SocketAddr::from((Ipv6Addr::UNSPECIFIED, cli_bind.port()))
+            );
+
+            let udp_v6 = bind_local_udp(cli_v6)?;
+            for (target, msg) in [(&target_v6, b"v6->v6".as_slice()), (&target_v4, b"v6->v4")] {
+                udp_v6.send(&socks5_udp_pack(target, msg)).await?;
+                let n = udp_v6.recv(&mut buf).await?;
+                let (source, plain) = socks5_udp_unpack(&buf[..n])?;
+                assert_eq!(&source, target);
+                assert_eq!(plain, msg);
+            }
+
+            // 2. IPv4 SOCKS5 control connection on the same `[::]:port` listener receives ATYP_IPV4 `0.0.0.0:port`.
+            let mut ctrl_v4 = TcpStream::connect(cli_v4).await?;
+            let bnd_v4 = socks5_udp_associate(&mut ctrl_v4).await?;
+            assert_eq!(
+                bnd_v4,
+                SocketAddr::from((Ipv4Addr::UNSPECIFIED, cli_bind.port()))
+            );
+
+            let udp_v4 = bind_local_udp(cli_v4)?;
+            for (target, msg) in [(&target_v4, b"v4->v4".as_slice()), (&target_v6, b"v4->v6")] {
+                udp_v4.send(&socks5_udp_pack(target, msg)).await?;
+                let n = udp_v4.recv(&mut buf).await?;
+                let (source, plain) = socks5_udp_unpack(&buf[..n])?;
+                assert_eq!(&source, target);
+                assert_eq!(plain, msg);
+            }
+
+            Ok::<(), io::Error>(())
+        };
+
+        match select(services, pin!(check_fut)).await {
+            Either::Right((res, _)) => res,
+            Either::Left(_) => Err(io::Error::other("service stopped early")),
+        }
+    }))
+    .unwrap()
+    .unwrap();
 }
