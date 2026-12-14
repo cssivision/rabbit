@@ -114,6 +114,10 @@ impl<S> CryptoStream<S> {
         Self::new(key, stream, StreamType::Request, StreamType::Response)
     }
 
+    pub(super) fn current_data_chunk_remaining(&self) -> (u64, usize) {
+        self.reader.current_data_chunk_remaining()
+    }
+
     fn new(key: Key, stream: S, read_type: StreamType, write_type: StreamType) -> Self {
         let writer = Writer::new(&key, write_type);
         let reader = Reader::new(key, read_type);
@@ -213,6 +217,13 @@ impl Reader {
         self.dec.is_some().then_some(self.peer_seed.as_slice())
     }
 
+    fn current_data_chunk_remaining(&self) -> (u64, usize) {
+        match &self.decoder {
+            Decoder::Aead(aead) => aead.current_data_chunk_remaining(),
+            Decoder::Stream => (0, 0),
+        }
+    }
+
     fn poll_init_decryptor<S>(
         &mut self,
         cx: &mut Context<'_>,
@@ -294,6 +305,7 @@ struct AeadDecoder {
     filled: usize,
     pos: usize,
     cap: usize,
+    data_chunk_count: u64,
 }
 
 impl AeadDecoder {
@@ -316,11 +328,16 @@ impl AeadDecoder {
             filled: 0,
             pos: 0,
             cap: 0,
+            data_chunk_count: 0,
         }
     }
 
     fn has_buffered(&self) -> bool {
         self.pos < self.cap
+    }
+
+    fn current_data_chunk_remaining(&self) -> (u64, usize) {
+        (self.data_chunk_count, self.cap.saturating_sub(self.pos))
     }
 
     fn drain(&mut self, dst: &mut [u8]) -> usize {
@@ -430,6 +447,7 @@ impl AeadDecoder {
                     dec.open_in_place(&mut self.buf[..record_size])?;
                     self.state = FrameState::Length;
                     if size > 0 {
+                        self.data_chunk_count += 1;
                         self.pos = 0;
                         self.cap = size;
                         return Poll::Ready(Ok(size));
@@ -620,7 +638,9 @@ mod tests {
     use futures_util::{AsyncReadExt, AsyncWriteExt};
 
     use super::*;
+    use crate::addr::Address;
     use crate::cipher::Method;
+    use crate::tcp::read_target_header;
 
     #[derive(Default)]
     struct LimitedWriter {
@@ -749,6 +769,97 @@ mod tests {
             .unwrap();
         }
         wire.to_vec()
+    }
+
+    async fn client_wire(key: &Key, chunks: &[&[u8]]) -> Vec<u8> {
+        let mut client = CryptoStream::client(key.clone(), Vec::new());
+        for chunk in chunks {
+            client.write_all(chunk).await.unwrap();
+        }
+        client.close().await.unwrap();
+        client.stream
+    }
+
+    fn target_header(target: &Address, padding_len: u16, payload: &[u8]) -> Vec<u8> {
+        let mut header = Vec::new();
+        target.encode(&mut header);
+        header.extend_from_slice(&padding_len.to_be_bytes());
+        header.resize(header.len() + padding_len as usize, 0);
+        header.extend_from_slice(payload);
+        header
+    }
+
+    #[test]
+    fn aead2022_rejects_padding_over_900() {
+        let key = Key::new(Method::Blake3Aes128Gcm, "cCOgj5XnbkAoGKhaT/qBqA==").unwrap();
+        let target = Address::from_host_port("example.com", 8080).unwrap();
+        let header = target_header(&target, 901, &[]);
+
+        awak::block_on(async {
+            let wire = client_wire(&key, &[&header]).await;
+            let mut server = CryptoStream::server(key, Cursor::new(wire));
+            let err = read_target_header(&mut server, true).await.unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+            assert!(err.to_string().contains("padding length exceeds 900"));
+        });
+    }
+
+    #[test]
+    fn aead2022_rejects_zero_padding_without_initial_payload() {
+        let key = Key::new(Method::Blake3Aes128Gcm, "cCOgj5XnbkAoGKhaT/qBqA==").unwrap();
+        let target = Address::from_host_port("example.com", 8080).unwrap();
+        let header = target_header(&target, 0, &[]);
+
+        awak::block_on(async {
+            let wire = client_wire(&key, &[&header]).await;
+            let mut server = CryptoStream::server(key, Cursor::new(wire));
+            let err = read_target_header(&mut server, true).await.unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+            assert!(err.to_string().contains("no payload in first data chunk"));
+        });
+    }
+
+    #[test]
+    fn aead2022_accepts_zero_padding_with_initial_payload() {
+        let key = Key::new(Method::Blake3Aes128Gcm, "cCOgj5XnbkAoGKhaT/qBqA==").unwrap();
+        let target = Address::from_host_port("example.com", 8080).unwrap();
+        let header = target_header(&target, 0, b"initial");
+
+        awak::block_on(async {
+            let wire = client_wire(&key, &[&header]).await;
+            let mut server = CryptoStream::server(key, Cursor::new(wire));
+            let parsed = read_target_header(&mut server, true).await.unwrap();
+            assert_eq!(parsed, target);
+        });
+    }
+
+    #[test]
+    fn aead2022_accepts_padding_without_initial_payload() {
+        let key = Key::new(Method::Blake3Aes128Gcm, "cCOgj5XnbkAoGKhaT/qBqA==").unwrap();
+        let target = Address::from_host_port("example.com", 8080).unwrap();
+        let header = target_header(&target, 16, &[]);
+
+        awak::block_on(async {
+            let wire = client_wire(&key, &[&header]).await;
+            let mut server = CryptoStream::server(key, Cursor::new(wire));
+            let parsed = read_target_header(&mut server, true).await.unwrap();
+            assert_eq!(parsed, target);
+        });
+    }
+
+    #[test]
+    fn aead2022_accepts_header_spanning_chunks() {
+        let key = Key::new(Method::Blake3Aes128Gcm, "cCOgj5XnbkAoGKhaT/qBqA==").unwrap();
+        let target = Address::from_host_port("example.com", 8080).unwrap();
+        let header = target_header(&target, 0, &[]);
+        let split = header.len() - 2;
+
+        awak::block_on(async {
+            let wire = client_wire(&key, &[&header[..split], &header[split..]]).await;
+            let mut server = CryptoStream::server(key, Cursor::new(wire));
+            let parsed = read_target_header(&mut server, true).await.unwrap();
+            assert_eq!(parsed, target);
+        });
     }
 
     #[test]

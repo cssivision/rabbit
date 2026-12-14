@@ -28,6 +28,7 @@ const MAX_BATCH_ACCEPTS: usize = 64;
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(1);
 const INITIAL_PADDING_LEN: usize = 16;
+const MAX_AEAD2022_PADDING: usize = 900;
 
 fn poll_accept(
     listener: &TcpListener,
@@ -87,9 +88,12 @@ where
     writer.flush().await
 }
 
-async fn read_target_header<R>(reader: &mut R, is_aead2022: bool) -> io::Result<Address>
+async fn read_target_header<S>(
+    reader: &mut CryptoStream<S>,
+    is_aead2022: bool,
+) -> io::Result<Address>
 where
-    R: AsyncRead + Unpin + ?Sized,
+    S: AsyncRead + Unpin,
 {
     timeout(HANDSHAKE_TIMEOUT, async {
         let (_, target) = Address::read(reader).await?;
@@ -97,9 +101,27 @@ where
             let mut len_buf = [0u8; 2];
             reader.read_exact(&mut len_buf).await?;
             let padding_len = u16::from_be_bytes(len_buf) as usize;
+            if padding_len > MAX_AEAD2022_PADDING {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "AEAD-2022 padding length exceeds 900",
+                ));
+            }
             if padding_len > 0 {
                 let mut padding = vec![0u8; padding_len];
                 reader.read_exact(&mut padding).await?;
+            }
+            if padding_len == 0 {
+                let (chunk_count, chunk_remaining) = reader.current_data_chunk_remaining();
+                if chunk_count == 1 && chunk_remaining == 0 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "no payload in first data chunk, and padding is 0",
+                    ));
+                }
+                if chunk_count > 1 {
+                    log::warn!("AEAD-2022 TCP header spans multiple chunks");
+                }
             }
         }
         Ok(target)
