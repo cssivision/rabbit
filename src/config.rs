@@ -28,7 +28,7 @@ pub enum Mode {
     TcpAndUdp,
 }
 
-/// Server-side Shadowsocks listener configuration.
+/// Server-side tunnel listener configuration.
 #[derive(Serialize, Deserialize, Debug, Clone)]
 #[serde(deny_unknown_fields)]
 pub struct Server {

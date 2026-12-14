@@ -98,7 +98,7 @@ impl StreamType {
     }
 }
 
-/// Lock-free async stream wrapper providing transparent Shadowsocks encryption and decryption.
+/// Lock-free async stream wrapper providing transparent stream encryption and decryption.
 pub(super) struct CryptoStream<S> {
     stream: S,
     reader: Reader,

@@ -101,7 +101,7 @@ impl Session {
     }
 }
 
-/// Poll-driven client UDP relay speaking RFC 1928 SOCKS5 UDP locally and Shadowsocks upstream.
+/// Poll-driven client UDP relay speaking RFC 1928 SOCKS5 UDP locally and encrypted UDP upstream.
 struct Relay {
     socket: Arc<UdpSocket>,
     server_addr: SocketAddr,

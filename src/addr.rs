@@ -10,7 +10,7 @@ pub const ATYP_IPV4: u8 = 1;
 pub const ATYP_DOMAIN: u8 = 3;
 pub const ATYP_IPV6: u8 = 4;
 
-/// Shadowsocks / SOCKS5 target address (`[atyp][addr][port]`).
+/// SOCKS5 target address (`[atyp][addr][port]`).
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Address {
     Socket(SocketAddr),
