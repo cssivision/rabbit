@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 use rabbit::addr::Address;
 use rabbit::cipher::{Key, Method};
 use rabbit::udp::legacy;
-use rabbit::udp::sip022::Sip022;
+use rabbit::udp::sip022::Client;
 
 use crate::support::{LOOPBACK, method_name, password_for, reserve_both, reserve_tcp, reserve_udp};
 
@@ -164,7 +164,7 @@ impl RabbitProc {
 
     fn wait_udp_ready(&mut self, method: Method, probe_echo: SocketAddr) -> io::Result<()> {
         let key = Key::new(method, password_for(method))?;
-        let mut sip = Sip022::from_key(&key)?;
+        let mut sip = Client::from_key(&key)?;
         let target = Address::Socket(probe_echo);
         let sock = UdpSocket::bind(LOOPBACK)?;
         sock.connect(self.server_addr)?;
@@ -172,23 +172,21 @@ impl RabbitProc {
 
         let mut buf = [0u8; 256];
         let deadline = Instant::now() + Duration::from_secs(5);
-        let mut seq = 1u64;
         loop {
             if let Some(status) = self.child.try_wait()? {
                 return Err(self.start_error(format!("rabbit exited: {status}")));
             }
             let wire = match &mut sip {
-                Some(codec) => codec.seal_client(0xdead_beef, seq, &target, b"ready")?,
+                Some(client) => client.seal(&target, b"ready")?,
                 None => legacy::seal(&key, &target, b"ready")?,
             };
-            seq += 1;
             let _ = sock.send(&wire);
             if let Ok(n) = sock.recv(&mut buf) {
                 let decoded = match &mut sip {
-                    Some(codec) => codec.open_server(&buf[..n]).map(|p| p.payload),
-                    None => legacy::open(&key, &buf[..n]).map(|(_, p)| p),
+                    Some(client) => client.open(&buf[..n]),
+                    None => legacy::open(&key, &buf[..n]),
                 };
-                if decoded.is_ok_and(|p| &p[..] == b"ready") {
+                if decoded.is_ok_and(|(_, p)| &p[..] == b"ready") {
                     return Ok(());
                 }
             }

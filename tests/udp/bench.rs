@@ -18,7 +18,7 @@ use getopts::Options;
 use rabbit::addr::Address;
 use rabbit::cipher::{Key, Method};
 use rabbit::udp::legacy;
-use rabbit::udp::sip022::Sip022;
+use rabbit::udp::sip022::Client;
 use rabbit_proc::RabbitProc;
 use socket2::SockRef;
 use support::{LOOPBACK, UdpEcho, method_name, parse_methods, password_for};
@@ -42,25 +42,17 @@ struct Settings {
 enum ClientCodec {
     Direct,
     Legacy(Key),
-    Sip022 {
-        codec: Sip022,
-        session_id: u64,
-        next_packet_id: u64,
-    },
+    Sip022(Client),
 }
 
 impl ClientCodec {
-    fn new(method: Option<Method>, session_id: u64) -> io::Result<Self> {
+    fn new(method: Option<Method>) -> io::Result<Self> {
         let Some(method) = method else {
             return Ok(Self::Direct);
         };
         let key = Key::new(method, password_for(method))?;
-        match Sip022::from_key(&key)? {
-            Some(codec) => Ok(Self::Sip022 {
-                codec,
-                session_id,
-                next_packet_id: 1,
-            }),
+        match Client::from_key(&key)? {
+            Some(client) => Ok(Self::Sip022(client)),
             None => Ok(Self::Legacy(key)),
         }
     }
@@ -69,17 +61,7 @@ impl ClientCodec {
         match self {
             Self::Direct => Ok(payload.to_vec()),
             Self::Legacy(key) => Ok(legacy::seal(key, target, payload)?.to_vec()),
-            Self::Sip022 {
-                codec,
-                session_id,
-                next_packet_id,
-            } => {
-                let packet_id = *next_packet_id;
-                *next_packet_id = packet_id.wrapping_add(1);
-                Ok(codec
-                    .seal_client(*session_id, packet_id, target, payload)?
-                    .to_vec())
-            }
+            Self::Sip022(client) => Ok(client.seal(target, payload)?.to_vec()),
         }
     }
 
@@ -87,7 +69,7 @@ impl ClientCodec {
         match self {
             Self::Direct => Ok(packet.to_vec()),
             Self::Legacy(key) => Ok(legacy::open(key, packet)?.1.to_vec()),
-            Self::Sip022 { codec, .. } => Ok(codec.open_server(packet)?.payload.to_vec()),
+            Self::Sip022(client) => Ok(client.open(packet)?.1.to_vec()),
         }
     }
 }
@@ -98,13 +80,13 @@ struct Peer {
 }
 
 impl Peer {
-    fn connect(addr: SocketAddr, method: Option<Method>, session_id: u64) -> io::Result<Self> {
+    fn connect(addr: SocketAddr, method: Option<Method>) -> io::Result<Self> {
         let socket = UdpSocket::bind(LOOPBACK)?;
         let sock_ref = SockRef::from(&socket);
         let _ = sock_ref.set_recv_buffer_size(SOCKET_BUF);
         let _ = sock_ref.set_send_buffer_size(SOCKET_BUF);
         socket.connect(addr)?;
-        let codec = ClientCodec::new(method, session_id)?;
+        let codec = ClientCodec::new(method)?;
         Ok(Self { socket, codec })
     }
 
@@ -112,9 +94,9 @@ impl Peer {
         self.socket.set_nonblocking(false)?;
         self.socket
             .set_read_timeout(Some(Duration::from_millis(200)))?;
-        let wire = self.codec.seal(target, b"warmup")?;
         let mut buf = [0u8; 256];
         for _ in 0..10 {
+            let wire = self.codec.seal(target, b"warmup")?;
             self.socket.send(&wire)?;
             if let Ok(n) = self.socket.recv(&mut buf)
                 && self
@@ -332,14 +314,12 @@ fn exercise(
     settings: &Settings,
     mut report: impl FnMut(String, Metrics),
 ) -> io::Result<()> {
-    static SESSION_ID: AtomicU64 = AtomicU64::new(0x1000);
     let target = Address::Socket(echo_addr);
 
     for count in std::iter::once(1).chain(settings.peers.iter().copied()) {
         let mut peers = Vec::with_capacity(count);
         for _ in 0..count {
-            let sid = SESSION_ID.fetch_add(1, Ordering::Relaxed);
-            let mut peer = Peer::connect(addr, method, sid)?;
+            let mut peer = Peer::connect(addr, method)?;
             peer.handshake(&target)?;
             peers.push(peer);
         }
@@ -367,8 +347,7 @@ fn exercise(
     }
 
     if settings.large_size > 0 {
-        let sid = SESSION_ID.fetch_add(1, Ordering::Relaxed);
-        let mut peer = Peer::connect(addr, method, sid)?;
+        let mut peer = Peer::connect(addr, method)?;
         peer.handshake(&target)?;
         let before = pid.and_then(process_metrics);
         let mut result = workload(
@@ -398,10 +377,7 @@ fn exercise(
 
     if settings.churn > 0 {
         let mut peers: Vec<_> = (0..settings.churn)
-            .map(|_| {
-                let sid = SESSION_ID.fetch_add(1, Ordering::Relaxed);
-                Peer::connect(addr, method, sid)
-            })
+            .map(|_| Peer::connect(addr, method))
             .collect::<io::Result<_>>()?;
         report(
             format!("{} new peers", settings.churn),

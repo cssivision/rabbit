@@ -1,28 +1,27 @@
 mod aead;
+mod block;
 mod stream;
 
 use std::io;
 use std::sync::Arc;
 
+pub(crate) use aead::AeadCipher;
 use base64::Engine;
+pub(crate) use block::BlockCipher;
 use hkdf::Hkdf;
 use md5::compute;
 use serde::{Deserialize, Serialize};
 use sha1::Sha1;
 
-pub use aead::{udp_open, udp_seal};
-
-pub(crate) use aead::UdpAeadKey;
-use aead::{AwsLcAead, ChaCha20Poly1305, XChaCha20IetfPoly1305};
-use stream::{
-    Aes128CfbDec, Aes128CfbEnc, Aes128Ctr, Aes192CfbDec, Aes192CfbEnc, Aes192Ctr, Aes256CfbDec,
-    Aes256CfbEnc, Aes256Ctr, Camellia128CfbDec, Camellia128CfbEnc, Camellia192CfbDec,
-    Camellia192CfbEnc, Camellia256CfbDec, Camellia256CfbEnc, ChaCha20, ChaCha20Ietf, Salsa20,
-    new_ctr_or_stream,
-};
-
 const MD5_LEN: usize = 16;
 const AEAD2022_SUBKEY_CONTEXT: &str = "shadowsocks 2022 session subkey";
+pub(crate) const TAG_LEN: usize = 16;
+
+#[derive(Clone, Copy)]
+pub(super) enum Direction {
+    Seal,
+    Open,
+}
 
 pub(crate) trait CipherCore: Send + Sync {
     fn apply(&mut self, data: &mut [u8]) -> io::Result<()>;
@@ -97,10 +96,6 @@ impl Method {
         )
     }
 
-    pub fn is_chacha2022(self) -> bool {
-        matches!(self, Self::Blake3ChaCha20Poly1305)
-    }
-
     pub fn key_len(self) -> usize {
         match self {
             Self::Aes128Cfb
@@ -150,7 +145,7 @@ impl Method {
     }
 
     pub fn tag_len(self) -> usize {
-        if self.is_aead() { 16 } else { 0 }
+        if self.is_aead() { TAG_LEN } else { 0 }
     }
 
     pub fn max_payload_len(self) -> usize {
@@ -206,7 +201,7 @@ impl Key {
     pub(crate) fn encryptor(&self) -> Encryptor {
         let mut seed = vec![0u8; self.method.seed_len()];
         rand::fill(&mut seed[..]);
-        let core = self.make_encrypt_core(&seed);
+        let core = self.build_core(&seed, Direction::Seal);
         Encryptor {
             seed: seed.into_boxed_slice(),
             core,
@@ -214,123 +209,17 @@ impl Key {
     }
 
     pub(crate) fn decryptor(&self, seed: &[u8]) -> Decryptor {
-        let core = self.make_decrypt_core(seed);
-        Decryptor { core }
-    }
-
-    fn make_encrypt_core(&self, seed: &[u8]) -> Box<dyn CipherCore> {
-        let key = self.as_bytes();
-        match self.method {
-            Method::Aes128Cfb => Box::new(Aes128CfbEnc::new(key, seed)),
-            Method::Aes192Cfb => Box::new(Aes192CfbEnc::new(key, seed)),
-            Method::Aes256Cfb => Box::new(Aes256CfbEnc::new(key, seed)),
-            Method::Camellia128Cfb => Box::new(Camellia128CfbEnc::new(key, seed)),
-            Method::Camellia192Cfb => Box::new(Camellia192CfbEnc::new(key, seed)),
-            Method::Camellia256Cfb => Box::new(Camellia256CfbEnc::new(key, seed)),
-            Method::Aes128Ctr => new_ctr_or_stream::<Aes128Ctr>(key, seed),
-            Method::Aes192Ctr => new_ctr_or_stream::<Aes192Ctr>(key, seed),
-            Method::Aes256Ctr => new_ctr_or_stream::<Aes256Ctr>(key, seed),
-            Method::ChaCha20 => new_ctr_or_stream::<ChaCha20>(key, seed),
-            Method::ChaCha20Ietf => new_ctr_or_stream::<ChaCha20Ietf>(key, seed),
-            Method::Salsa20 => new_ctr_or_stream::<Salsa20>(key, seed),
-            Method::Blake3Aes128Gcm => Box::new(AwsLcAead::new_blake3_enc(
-                &aws_lc_rs::aead::AES_128_GCM,
-                key,
-                seed,
-                16,
-            )),
-            Method::Blake3Aes256Gcm => Box::new(AwsLcAead::new_blake3_enc(
-                &aws_lc_rs::aead::AES_256_GCM,
-                key,
-                seed,
-                32,
-            )),
-            Method::Blake3ChaCha20Poly1305 => Box::new(AwsLcAead::new_blake3_enc(
-                &aws_lc_rs::aead::CHACHA20_POLY1305,
-                key,
-                seed,
-                32,
-            )),
-            Method::Aes128Gcm => Box::new(AwsLcAead::new_legacy_enc(
-                &aws_lc_rs::aead::AES_128_GCM,
-                key,
-                seed,
-            )),
-            Method::Aes192Gcm => Box::new(AwsLcAead::new_legacy_enc(
-                &aws_lc_rs::aead::AES_192_GCM,
-                key,
-                seed,
-            )),
-            Method::Aes256Gcm => Box::new(AwsLcAead::new_legacy_enc(
-                &aws_lc_rs::aead::AES_256_GCM,
-                key,
-                seed,
-            )),
-            Method::ChaCha20Poly1305 => Box::new(ChaCha20Poly1305::new_enc(key, seed)),
-            Method::ChaCha20IetfPoly1305 => Box::new(AwsLcAead::new_legacy_enc(
-                &aws_lc_rs::aead::CHACHA20_POLY1305,
-                key,
-                seed,
-            )),
-            Method::XChaCha20IetfPoly1305 => Box::new(XChaCha20IetfPoly1305::new_enc(key, seed)),
+        Decryptor {
+            core: self.build_core(seed, Direction::Open),
         }
     }
 
-    fn make_decrypt_core(&self, seed: &[u8]) -> Box<dyn CipherCore> {
+    fn build_core(&self, seed: &[u8], dir: Direction) -> Box<dyn CipherCore> {
         let key = self.as_bytes();
-        match self.method {
-            Method::Aes128Cfb => Box::new(Aes128CfbDec::new(key, seed)),
-            Method::Aes192Cfb => Box::new(Aes192CfbDec::new(key, seed)),
-            Method::Aes256Cfb => Box::new(Aes256CfbDec::new(key, seed)),
-            Method::Camellia128Cfb => Box::new(Camellia128CfbDec::new(key, seed)),
-            Method::Camellia192Cfb => Box::new(Camellia192CfbDec::new(key, seed)),
-            Method::Camellia256Cfb => Box::new(Camellia256CfbDec::new(key, seed)),
-            Method::Aes128Ctr => new_ctr_or_stream::<Aes128Ctr>(key, seed),
-            Method::Aes192Ctr => new_ctr_or_stream::<Aes192Ctr>(key, seed),
-            Method::Aes256Ctr => new_ctr_or_stream::<Aes256Ctr>(key, seed),
-            Method::ChaCha20 => new_ctr_or_stream::<ChaCha20>(key, seed),
-            Method::ChaCha20Ietf => new_ctr_or_stream::<ChaCha20Ietf>(key, seed),
-            Method::Salsa20 => new_ctr_or_stream::<Salsa20>(key, seed),
-            Method::Blake3Aes128Gcm => Box::new(AwsLcAead::new_blake3_dec(
-                &aws_lc_rs::aead::AES_128_GCM,
-                key,
-                seed,
-                16,
-            )),
-            Method::Blake3Aes256Gcm => Box::new(AwsLcAead::new_blake3_dec(
-                &aws_lc_rs::aead::AES_256_GCM,
-                key,
-                seed,
-                32,
-            )),
-            Method::Blake3ChaCha20Poly1305 => Box::new(AwsLcAead::new_blake3_dec(
-                &aws_lc_rs::aead::CHACHA20_POLY1305,
-                key,
-                seed,
-                32,
-            )),
-            Method::Aes128Gcm => Box::new(AwsLcAead::new_legacy_dec(
-                &aws_lc_rs::aead::AES_128_GCM,
-                key,
-                seed,
-            )),
-            Method::Aes192Gcm => Box::new(AwsLcAead::new_legacy_dec(
-                &aws_lc_rs::aead::AES_192_GCM,
-                key,
-                seed,
-            )),
-            Method::Aes256Gcm => Box::new(AwsLcAead::new_legacy_dec(
-                &aws_lc_rs::aead::AES_256_GCM,
-                key,
-                seed,
-            )),
-            Method::ChaCha20Poly1305 => Box::new(ChaCha20Poly1305::new_dec(key, seed)),
-            Method::ChaCha20IetfPoly1305 => Box::new(AwsLcAead::new_legacy_dec(
-                &aws_lc_rs::aead::CHACHA20_POLY1305,
-                key,
-                seed,
-            )),
-            Method::XChaCha20IetfPoly1305 => Box::new(XChaCha20IetfPoly1305::new_dec(key, seed)),
+        if self.method.is_aead() {
+            aead::build(self.method, key, seed, dir)
+        } else {
+            stream::build(self.method, key, seed, dir)
         }
     }
 }
@@ -362,14 +251,14 @@ impl Decryptor {
     }
 }
 
-pub(crate) fn derive_blake3_subkey(key: &[u8], salt: &[u8]) -> [u8; 32] {
+pub(super) fn derive_blake3_subkey(key: &[u8], salt: &[u8]) -> [u8; 32] {
     let mut hasher = blake3::Hasher::new_derive_key(AEAD2022_SUBKEY_CONTEXT);
     hasher.update(key);
     hasher.update(salt);
     *hasher.finalize().as_bytes()
 }
 
-pub(crate) fn hkdf_sha1(secret: &[u8], salt: &[u8], info: &[u8], out: &mut [u8]) -> io::Result<()> {
+pub(super) fn hkdf_sha1(secret: &[u8], salt: &[u8], info: &[u8], out: &mut [u8]) -> io::Result<()> {
     let hk = Hkdf::<Sha1>::new(Some(salt), secret);
     hk.expand(info, out)
         .map_err(|e| io::Error::other(e.to_string()))

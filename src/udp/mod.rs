@@ -2,67 +2,74 @@ pub mod legacy;
 pub(crate) mod server;
 pub mod sip022;
 
+use std::io;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use bytes::Bytes;
 pub(crate) use server::serve;
+
+use crate::addr::Address;
+use crate::cipher::Key;
 
 pub(crate) const MAX_PAYLOAD: usize = 65_507;
 pub(crate) const RECV_SIZE: usize = 65_536;
 
-const BLOCK_BIT_LOG: u32 = 6;
-const RING_BLOCKS: u64 = 128;
-const WINDOW_SIZE: u64 = (RING_BLOCKS - 1) * (1 << BLOCK_BIT_LOG);
-const BLOCK_MASK: u64 = RING_BLOCKS - 1;
-const BIT_MASK: u64 = (1 << BLOCK_BIT_LOG) - 1;
-
-/// Generate a non-zero random 64-bit SIP022 session ID.
-pub fn random_session_id() -> u64 {
-    let mut buf = [0u8; 8];
-    rand::fill(&mut buf[..]);
-    let id = u64::from_be_bytes(buf);
-    if id == 0 { 1 } else { id }
+/// Per-flow outbound datagram sealer shared with a session's reply task.
+#[derive(Clone)]
+pub(crate) enum Sealer {
+    Legacy(Key),
+    Sip022(Arc<sip022::Sealer>),
 }
 
-/// Sliding replay window over 64-bit packet IDs.
-pub struct PacketWindow {
-    last: u64,
-    ring: [u64; RING_BLOCKS as usize],
-}
-
-impl Default for PacketWindow {
-    fn default() -> Self {
-        Self {
-            last: 0,
-            ring: [0u64; RING_BLOCKS as usize],
+impl Sealer {
+    pub(crate) fn seal(&self, source: &Address, payload: &[u8]) -> io::Result<Bytes> {
+        match self {
+            Self::Legacy(key) => legacy::seal(key, source, payload),
+            Self::Sip022(session) => session.seal(source, payload),
         }
     }
 }
 
-impl PacketWindow {
-    pub fn new() -> Self {
-        Self::default()
+/// Server-side UDP datagram codec dispatching between stateless Legacy and stateful SIP022.
+pub(crate) enum Codec {
+    Legacy(Key),
+    Sip022(sip022::Server),
+}
+
+impl Codec {
+    pub(crate) fn new(key: Key) -> io::Result<Self> {
+        if key.method().is_aead2022() {
+            Ok(Self::Sip022(sip022::Server::new(&key)?))
+        } else {
+            Ok(Self::Legacy(key))
+        }
     }
 
-    pub fn validate(&mut self, packet_id: u64) -> bool {
-        if packet_id == u64::MAX {
-            return false;
-        }
-
-        let mut index_block = packet_id >> BLOCK_BIT_LOG;
-        if packet_id > self.last {
-            let current = self.last >> BLOCK_BIT_LOG;
-            let diff = (index_block - current).min(RING_BLOCKS);
-            for d in 1..=diff {
-                self.ring[((current + d) & BLOCK_MASK) as usize] = 0;
+    pub(crate) fn open(
+        &mut self,
+        packet: &[u8],
+        now: Instant,
+    ) -> io::Result<(Address, u64, Bytes)> {
+        match self {
+            Self::Legacy(key) => {
+                let (target, payload) = legacy::open(key, packet)?;
+                Ok((target, 0, payload))
             }
-            self.last = packet_id;
-        } else if self.last - packet_id > WINDOW_SIZE {
-            return false;
+            Self::Sip022(server) => server.open(packet, now),
         }
+    }
 
-        index_block &= BLOCK_MASK;
-        let index_bit = packet_id & BIT_MASK;
-        let old = self.ring[index_block as usize];
-        let new = old | (1 << index_bit);
-        self.ring[index_block as usize] = new;
-        old != new
+    pub(crate) fn sealer(&self, session_id: u64) -> io::Result<Sealer> {
+        match self {
+            Self::Legacy(key) => Ok(Sealer::Legacy(key.clone())),
+            Self::Sip022(server) => Ok(Sealer::Sip022(server.sealer(session_id)?)),
+        }
+    }
+
+    pub(crate) fn sweep_idle(&mut self, now: Instant, idle: Duration) {
+        if let Self::Sip022(server) = self {
+            server.sweep_idle(now, idle);
+        }
     }
 }

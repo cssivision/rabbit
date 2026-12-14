@@ -56,6 +56,15 @@ impl Address {
         }
     }
 
+    /// Wire byte length written by [`Self::encode`].
+    pub fn encoded_len(&self) -> usize {
+        match self {
+            Self::Socket(SocketAddr::V4(_)) => 1 + 4 + 2,
+            Self::Socket(SocketAddr::V6(_)) => 1 + 16 + 2,
+            Self::Domain(host, _) => 1 + 1 + host.len() + 2,
+        }
+    }
+
     /// Encode this address in SOCKS5 wire format (`[atyp][addr][port]`) into `dst`.
     pub fn encode(&self, dst: &mut impl BufMut) {
         match self {

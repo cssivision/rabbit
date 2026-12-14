@@ -16,7 +16,7 @@ use rabbit::cipher::{Key, Method};
 use rabbit::config::{self, Addr, Transport};
 use rabbit::server::Server;
 use rabbit::udp::legacy;
-use rabbit::udp::sip022::Sip022;
+use rabbit::udp::sip022::Client;
 use rabbit_proc::RabbitProc;
 use rand::{Rng, SeedableRng, rngs::StdRng};
 
@@ -72,24 +72,22 @@ fn udp_large_datagrams_across_cipher_families() {
 
             let check_fut = async {
                 let sock = bind_connected_client(server_addr).await?;
-                let mut sip = Sip022::from_key(&key)?;
+                let mut sip = Client::from_key(&key)?;
                 let mut recv_buf = vec![0u8; 65_536];
                 let mut rng = StdRng::seed_from_u64(7);
 
-                for (idx, size) in [48 * 1024usize, 60 * 1024].into_iter().enumerate() {
+                for size in [48 * 1024usize, 60 * 1024] {
                     let mut payload = vec![0u8; size];
                     rng.fill_bytes(&mut payload);
                     let wire = match &mut sip {
-                        Some(codec) => {
-                            codec.seal_client(0x9001, idx as u64 + 1, &target, &payload)?
-                        }
+                        Some(client) => client.seal(&target, &payload)?,
                         None => legacy::seal(&key, &target, &payload)?,
                     };
                     sock.send(&wire).await?;
                     let n = sock.recv(&mut recv_buf).await?;
-                    let decoded = match &mut sip {
-                        Some(codec) => codec.open_server(&recv_buf[..n])?.payload,
-                        None => legacy::open(&key, &recv_buf[..n])?.1,
+                    let (_, decoded) = match &mut sip {
+                        Some(client) => client.open(&recv_buf[..n])?,
+                        None => legacy::open(&key, &recv_buf[..n])?,
                     };
                     assert_eq!(&decoded[..], &payload[..], "{method:?} size={size}");
                 }
@@ -143,9 +141,8 @@ fn udp_multi_peer_concurrent_high_volume() {
                     async move {
                         let sock = UdpSocket::bind(SocketAddr::from(LOOPBACK))?;
                         sock.connect(server_addr)?;
-                        let mut sip = Sip022::from_key(&key)?;
+                        let mut sip = Client::from_key(&key)?;
                         let mut recv_buf = vec![0u8; 4096];
-                        let session_id = 0x5000 + peer_idx as u64;
 
                         for seq in 0..PACKETS_PER_PEER {
                             let mut payload = vec![0u8; 1024];
@@ -156,19 +153,14 @@ fn udp_multi_peer_concurrent_high_volume() {
                             }
 
                             let wire = match &mut sip {
-                                Some(codec) => codec.seal_client(
-                                    session_id,
-                                    seq as u64 + 1,
-                                    &target,
-                                    &payload,
-                                )?,
+                                Some(client) => client.seal(&target, &payload)?,
                                 None => legacy::seal(&key, &target, &payload)?,
                             };
                             sock.send(&wire).await?;
                             let n = sock.recv(&mut recv_buf).await?;
-                            let decoded = match &mut sip {
-                                Some(codec) => codec.open_server(&recv_buf[..n])?.payload,
-                                None => legacy::open(&key, &recv_buf[..n])?.1,
+                            let (_, decoded) = match &mut sip {
+                                Some(client) => client.open(&recv_buf[..n])?,
+                                None => legacy::open(&key, &recv_buf[..n])?,
                             };
                             assert_eq!(&decoded[..], &payload[..]);
                         }
@@ -218,27 +210,25 @@ fn udp_sessions_keep_isolated_upstream_sockets_and_reject_replays() {
             let check_fut = async {
                 let sock_a = bind_connected_client(server_addr).await?;
                 let sock_b = bind_connected_client(server_addr).await?;
-                let mut codec_a = Sip022::new(key.method(), key.as_bytes())?;
-                let mut codec_b = Sip022::new(key.method(), key.as_bytes())?;
+                let mut client_a = Client::new(&key)?;
+                let mut client_b = Client::new(&key)?;
 
                 // Distinct client sessions must receive distinct upstream UDP ports.
-                let pkt_a1 = codec_a.seal_client(0x1001, 1, &target, b"what-port")?;
-                let pkt_b1 = codec_b.seal_client(0x2002, 1, &target, b"what-port")?;
+                let pkt_a1 = client_a.seal(&target, b"what-port")?;
+                let pkt_b1 = client_b.seal(&target, b"what-port")?;
                 sock_a.send(&pkt_a1).await?;
                 sock_b.send(&pkt_b1).await?;
 
                 let mut buf = vec![0u8; 2048];
                 let na = sock_a.recv(&mut buf).await?;
-                let rep_a = codec_a.open_server(&buf[..na])?;
+                let (_, port_a) = client_a.open(&buf[..na])?;
                 let nb = sock_b.recv(&mut buf).await?;
-                let rep_b = codec_b.open_server(&buf[..nb])?;
+                let (_, port_b) = client_b.open(&buf[..nb])?;
 
-                assert_eq!(rep_a.client_session_id, 0x1001);
-                assert_eq!(rep_b.client_session_id, 0x2002);
-                assert_eq!(rep_a.payload.len(), 2);
-                assert_eq!(rep_b.payload.len(), 2);
+                assert_eq!(port_a.len(), 2);
+                assert_eq!(port_b.len(), 2);
                 assert_ne!(
-                    rep_a.payload, rep_b.payload,
+                    port_a, port_b,
                     "distinct sessions shared the same upstream UDP port"
                 );
 
@@ -252,12 +242,11 @@ fn udp_sessions_keep_isolated_upstream_sockets_and_reject_replays() {
                 );
 
                 // Next packet_id = 2 on the same session must still succeed.
-                let pkt_a2 = codec_a.seal_client(0x1001, 2, &target, b"after-replay")?;
+                let pkt_a2 = client_a.seal(&target, b"after-replay")?;
                 sock_a.send(&pkt_a2).await?;
                 let n2 = sock_a.recv(&mut buf).await?;
-                let rep_a2 = codec_a.open_server(&buf[..n2])?;
-                assert_eq!(&rep_a2.payload[..], b"after-replay");
-                assert_eq!(rep_a2.packet_id, 2);
+                let (_, rep_a2) = client_a.open(&buf[..n2])?;
+                assert_eq!(&rep_a2[..], b"after-replay");
                 Ok::<(), io::Error>(())
             };
 
@@ -305,14 +294,14 @@ fn udp_corrupt_and_wrong_key_packets_are_dropped_without_disrupting_valid_peers(
             let check_fut = async {
                 let good_sock = bind_connected_client(server_addr).await?;
                 let bad_sock = bind_connected_client(server_addr).await?;
-                let mut good_sip = Sip022::from_key(&good_key)?;
-                let mut bad_sip = Sip022::from_key(&bad_key)?;
+                let mut good_sip = Client::from_key(&good_key)?;
+                let mut bad_sip = Client::from_key(&bad_key)?;
 
                 // Send truncated, random garbage, and wrong-key datagrams.
                 bad_sock.send(&[0x01, 0x02, 0x03]).await?;
                 bad_sock.send(&[0xff; 64]).await?;
                 let wrong_wire = match &mut bad_sip {
-                    Some(codec) => codec.seal_client(0xbad1, 1, &target, b"bad")?,
+                    Some(client) => client.seal(&target, b"bad")?,
                     None => legacy::seal(&bad_key, &target, b"bad")?,
                 };
                 bad_sock.send(&wrong_wire).await?;
@@ -327,14 +316,14 @@ fn udp_corrupt_and_wrong_key_packets_are_dropped_without_disrupting_valid_peers(
 
                 // Valid peer must still get immediate replies.
                 let good_wire = match &mut good_sip {
-                    Some(codec) => codec.seal_client(0x600d, 1, &target, b"still-alive")?,
+                    Some(client) => client.seal(&target, b"still-alive")?,
                     None => legacy::seal(&good_key, &target, b"still-alive")?,
                 };
                 good_sock.send(&good_wire).await?;
                 let n = good_sock.recv(&mut buf).await?;
-                let decoded = match &mut good_sip {
-                    Some(codec) => codec.open_server(&buf[..n])?.payload,
-                    None => legacy::open(&good_key, &buf[..n])?.1,
+                let (_, decoded) = match &mut good_sip {
+                    Some(client) => client.open(&buf[..n])?,
+                    None => legacy::open(&good_key, &buf[..n])?,
                 };
                 assert_eq!(&decoded[..], b"still-alive");
                 Ok::<(), io::Error>(())
@@ -386,16 +375,16 @@ fn both_transport_serves_concurrent_tcp_and_udp_traffic() {
         let udp_work = async {
             let udp_sock = UdpSocket::bind(SocketAddr::from(LOOPBACK))?;
             udp_sock.connect(server_addr)?;
-            let mut sip = Sip022::new(key.method(), key.as_bytes())?;
+            let mut sip = Client::new(&key)?;
             let mut buf = vec![0u8; 4096];
 
             for seq in 1..=200u64 {
                 let msg = format!("both-udp-packet-{seq:04}");
-                let pkt = sip.seal_client(0x99, seq, &udp_target, msg.as_bytes())?;
+                let pkt = sip.seal(&udp_target, msg.as_bytes())?;
                 udp_sock.send(&pkt).await?;
                 let n = udp_sock.recv(&mut buf).await?;
-                let rep = sip.open_server(&buf[..n])?;
-                assert_eq!(&rep.payload[..], msg.as_bytes());
+                let (_, payload) = sip.open(&buf[..n])?;
+                assert_eq!(&payload[..], msg.as_bytes());
             }
             Ok::<(), io::Error>(())
         };
@@ -428,21 +417,21 @@ async fn run_udp_round_trip(method: Method, echo_addr: SocketAddr) -> io::Result
 
     let check_fut = async {
         let sock = bind_connected_client(server_addr).await?;
-        let mut sip = Sip022::from_key(&key)?;
+        let mut sip = Client::from_key(&key)?;
         let mut recv_buf = vec![0u8; 65_536];
 
         for (idx, size) in [0usize, 1, 1400, 16_384, 32_000].into_iter().enumerate() {
             let payload: Vec<u8> = (0..size).map(|i| ((i + idx) % 251) as u8).collect();
             let wire = match &mut sip {
-                Some(codec) => codec.seal_client(0x7777, idx as u64 + 1, &target, &payload)?,
+                Some(client) => client.seal(&target, &payload)?,
                 None => legacy::seal(&key, &target, &payload)?,
             };
 
             sock.send(&wire).await?;
             let n = sock.recv(&mut recv_buf).await?;
-            let decoded = match &mut sip {
-                Some(codec) => codec.open_server(&recv_buf[..n])?.payload,
-                None => legacy::open(&key, &recv_buf[..n])?.1,
+            let (_, decoded) = match &mut sip {
+                Some(client) => client.open(&recv_buf[..n])?,
+                None => legacy::open(&key, &recv_buf[..n])?,
             };
             assert_eq!(&decoded[..], &payload[..]);
         }
@@ -450,14 +439,14 @@ async fn run_udp_round_trip(method: Method, echo_addr: SocketAddr) -> io::Result
         // Also test Domain("127.0.0.1", port) target path through UDP relay.
         let domain_target = Address::Domain("127.0.0.1".to_owned(), echo_addr.port());
         let wire = match &mut sip {
-            Some(codec) => codec.seal_client(0x7777, 100, &domain_target, b"domain-echo")?,
+            Some(client) => client.seal(&domain_target, b"domain-echo")?,
             None => legacy::seal(&key, &domain_target, b"domain-echo")?,
         };
         sock.send(&wire).await?;
         let n = sock.recv(&mut recv_buf).await?;
-        let decoded = match &mut sip {
-            Some(codec) => codec.open_server(&recv_buf[..n])?.payload,
-            None => legacy::open(&key, &recv_buf[..n])?.1,
+        let (_, decoded) = match &mut sip {
+            Some(client) => client.open(&recv_buf[..n])?,
+            None => legacy::open(&key, &recv_buf[..n])?,
         };
         assert_eq!(&decoded[..], b"domain-echo");
 

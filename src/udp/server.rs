@@ -1,6 +1,5 @@
 use std::collections::HashMap;
 use std::future::Future;
-use std::hash::Hash;
 use std::io;
 use std::net::SocketAddr;
 use std::pin::Pin;
@@ -16,14 +15,12 @@ use bytes::Bytes;
 use futures_util::Stream;
 use futures_util::stream::FuturesUnordered;
 
-use super::sip022::Sip022;
-use super::{MAX_PAYLOAD, PacketWindow, RECV_SIZE, legacy, random_session_id};
+use super::{Codec, MAX_PAYLOAD, RECV_SIZE};
 use crate::addr::Address;
 use crate::cipher::Key;
 use crate::net::{bind_udp, open_udp_upstream};
 use crate::{CHECK_INTERVAL, IDLE_TIMEOUT};
 
-const MAX_SESSIONS: usize = 2048;
 const MAX_BATCH_PACKETS: usize = 64;
 const MAX_PENDING_PACKETS: usize = 64;
 
@@ -67,170 +64,6 @@ impl AtomicInstant {
     }
 }
 
-fn evict_oldest<K, V, O>(map: &mut HashMap<K, V>, key_fn: impl Fn(&V) -> O)
-where
-    K: Clone + Eq + Hash,
-    O: Ord,
-{
-    if map.len() >= MAX_SESSIONS
-        && let Some(oldest) = map
-            .iter()
-            .min_by_key(|(_, v)| key_fn(v))
-            .map(|(k, _)| k.clone())
-    {
-        map.remove(&oldest);
-    }
-}
-
-struct Sip022Session {
-    client_session_id: u64,
-    server_session_id: u64,
-    next_packet_id: AtomicU64,
-}
-
-impl Sip022Session {
-    fn new(client_session_id: u64) -> Self {
-        Self {
-            client_session_id,
-            server_session_id: random_session_id(),
-            next_packet_id: AtomicU64::new(1),
-        }
-    }
-
-    fn next_packet_id(&self) -> u64 {
-        self.next_packet_id.fetch_add(1, Ordering::Relaxed)
-    }
-}
-
-struct Sip022Entry {
-    session: Arc<Sip022Session>,
-    window: PacketWindow,
-    last_active: Instant,
-}
-
-impl Sip022Entry {
-    fn new(client_session_id: u64, window: PacketWindow, now: Instant) -> Self {
-        Self {
-            session: Arc::new(Sip022Session::new(client_session_id)),
-            window,
-            last_active: now,
-        }
-    }
-
-    fn in_use(&self) -> bool {
-        Arc::strong_count(&self.session) > 1
-    }
-
-    fn active(&self, now: Instant, idle: Duration) -> bool {
-        self.in_use() || now.saturating_duration_since(self.last_active) < idle
-    }
-}
-
-/// Per-session outbound packet sealer owned exclusively by that session's reply task.
-enum Sealer {
-    Legacy(Key),
-    Sip022 {
-        codec: Sip022,
-        session: Arc<Sip022Session>,
-    },
-}
-
-impl Sealer {
-    fn seal(&mut self, source: &Address, payload: &[u8]) -> io::Result<Bytes> {
-        match self {
-            Self::Legacy(key) => legacy::seal(key, source, payload),
-            Self::Sip022 { codec, session } => codec.seal_server(
-                session.server_session_id,
-                session.next_packet_id(),
-                session.client_session_id,
-                source,
-                payload,
-            ),
-        }
-    }
-}
-
-enum Protocol {
-    Legacy(Key),
-    Sip022 {
-        key: Key,
-        codec: Sip022,
-        sessions: HashMap<u64, Sip022Entry>,
-    },
-}
-
-impl Protocol {
-    fn new(key: Key) -> io::Result<Self> {
-        match Sip022::from_key(&key)? {
-            Some(codec) => Ok(Self::Sip022 {
-                key,
-                codec,
-                sessions: HashMap::new(),
-            }),
-            None => Ok(Self::Legacy(key)),
-        }
-    }
-
-    fn open_request(&mut self, packet: &[u8], now: Instant) -> io::Result<(Address, u64, Bytes)> {
-        match self {
-            Self::Legacy(key) => {
-                let (target, payload) = legacy::open(key, packet)?;
-                Ok((target, 0, payload))
-            }
-            Self::Sip022 {
-                codec, sessions, ..
-            } => {
-                let req = codec.open_client(packet)?;
-                if let Some(entry) = sessions.get_mut(&req.client_session_id) {
-                    if !entry.window.validate(req.packet_id) {
-                        return Err(replay_error(req.client_session_id, req.packet_id));
-                    }
-                    entry.last_active = now;
-                } else {
-                    let mut window = PacketWindow::new();
-                    if !window.validate(req.packet_id) {
-                        return Err(replay_error(req.client_session_id, req.packet_id));
-                    }
-                    evict_oldest(sessions, |e| (e.in_use(), e.last_active));
-                    sessions.insert(
-                        req.client_session_id,
-                        Sip022Entry::new(req.client_session_id, window, now),
-                    );
-                }
-                Ok((req.target, req.client_session_id, req.payload))
-            }
-        }
-    }
-
-    fn sealer(&self, client_session_id: u64) -> io::Result<Sealer> {
-        match self {
-            Self::Legacy(key) => Ok(Sealer::Legacy(key.clone())),
-            Self::Sip022 { key, sessions, .. } => {
-                let entry = sessions
-                    .get(&client_session_id)
-                    .ok_or_else(|| io::Error::other("missing SIP022 session"))?;
-                Ok(Sealer::Sip022 {
-                    codec: Sip022::new(key.method(), key.as_bytes())?,
-                    session: Arc::clone(&entry.session),
-                })
-            }
-        }
-    }
-
-    fn sweep_idle(&mut self, now: Instant, idle: Duration) {
-        if let Self::Sip022 { sessions, .. } = self {
-            sessions.retain(|_, entry| entry.active(now, idle));
-        }
-    }
-}
-
-fn replay_error(session_id: u64, packet_id: u64) -> io::Error {
-    io::Error::new(
-        io::ErrorKind::InvalidData,
-        format!("replayed 2022 udp packet: session {session_id:x}, packet id {packet_id}"),
-    )
-}
-
 /// Per-flow session state owned by `Relay`.
 /// Dropping `Ready` cancels `_reply_task` automatically when the spawned task handle is dropped.
 enum Session {
@@ -272,15 +105,12 @@ impl Session {
         }
     }
 
-    fn last_active(&self) -> Instant {
-        match self {
+    fn active(&self, now: Instant, idle: Duration) -> bool {
+        let last_active = match self {
             Self::Resolving { created_at, .. } => *created_at,
             Self::Ready { last_active, .. } => last_active.get(),
-        }
-    }
-
-    fn active(&self, now: Instant, idle: Duration) -> bool {
-        now.saturating_duration_since(self.last_active()) < idle
+        };
+        now.saturating_duration_since(last_active) < idle
     }
 }
 
@@ -288,7 +118,7 @@ impl Session {
 /// domains asynchronously without head-of-line blocking, and spawns per-session reply tasks.
 struct Relay {
     socket: Arc<UdpSocket>,
-    protocol: Protocol,
+    codec: Codec,
     sessions: HashMap<FlowKey, Session>,
     resolving: FuturesUnordered<ResolveFuture>,
     buf: Vec<u8>,
@@ -299,7 +129,7 @@ impl Relay {
     fn new(socket: UdpSocket, key: Key) -> io::Result<Self> {
         Ok(Self {
             socket: Arc::new(socket),
-            protocol: Protocol::new(key)?,
+            codec: Codec::new(key)?,
             sessions: HashMap::new(),
             resolving: FuturesUnordered::new(),
             buf: vec![0; RECV_SIZE],
@@ -308,7 +138,7 @@ impl Relay {
     }
 
     fn connect(&self, key: &FlowKey, target: SocketAddr) -> io::Result<Session> {
-        let mut sealer = self.protocol.sealer(key.session_id)?;
+        let sealer = self.codec.sealer(key.session_id)?;
         let socket = Arc::new(open_udp_upstream(target)?);
         let last_active = AtomicInstant::new(Instant::now());
         let reply_task = {
@@ -393,7 +223,7 @@ impl Relay {
             if let Some(e) = send_err {
                 log::debug!("UDP upstream send: {e}");
             } else {
-                self.insert_session(key, session);
+                self.sessions.insert(key, session);
             }
         }
     }
@@ -416,7 +246,7 @@ impl Relay {
 
     fn poll_send_to(&mut self, cx: &mut Context, (n, peer): (usize, SocketAddr)) -> io::Result<()> {
         let now = Instant::now();
-        let (target, session_id, payload) = self.protocol.open_request(&self.buf[..n], now)?;
+        let (target, session_id, payload) = self.codec.open(&self.buf[..n], now)?;
         let key = FlowKey {
             peer,
             target,
@@ -434,15 +264,11 @@ impl Relay {
         if let Address::Socket(target_addr) = key.target {
             let mut session = self.connect(&key, target_addr)?;
             session.poll_send(cx, payload, now)?;
-            self.insert_session(key, session);
+            self.sessions.insert(key, session);
             return Ok(());
         }
 
-        if self.resolving.len() >= MAX_SESSIONS {
-            return Err(io::Error::other("too many pending DNS resolves"));
-        }
-
-        self.insert_session(
+        self.sessions.insert(
             key.clone(),
             Session::Resolving {
                 pending: vec![payload],
@@ -457,14 +283,9 @@ impl Relay {
         Ok(())
     }
 
-    fn insert_session(&mut self, key: FlowKey, session: Session) {
-        evict_oldest(&mut self.sessions, Session::last_active);
-        self.sessions.insert(key, session);
-    }
-
     fn sweep_idle(&mut self, now: Instant, idle: Duration) {
         self.sessions.retain(|_, session| session.active(now, idle));
-        self.protocol.sweep_idle(now, idle);
+        self.codec.sweep_idle(now, idle);
     }
 }
 
@@ -494,6 +315,7 @@ mod tests {
 
     use super::*;
     use crate::cipher::Method;
+    use crate::udp::legacy;
 
     fn flow_key(port: u16) -> FlowKey {
         FlowKey {
@@ -520,64 +342,14 @@ mod tests {
             if let Session::Ready { last_active, .. } = &active {
                 last_active.update(t1);
             }
-            relay.insert_session(stale_key.clone(), stale);
-            relay.insert_session(active_key.clone(), active);
+            relay.sessions.insert(stale_key.clone(), stale);
+            relay.sessions.insert(active_key.clone(), active);
             relay.sweep_idle(t1, Duration::from_secs(5));
 
             assert!(!relay.sessions.contains_key(&stale_key));
             assert!(relay.sessions.contains_key(&active_key));
             assert_eq!(relay.sessions.len(), 1);
         });
-    }
-
-    #[test]
-    fn sip022_replay_window_survives_sweep_and_replays_do_not_refresh_idle_timer() {
-        let t0 = *EPOCH + Duration::from_secs(10);
-        let t1 = t0 + Duration::from_secs(10);
-        let key = Key::new(Method::Blake3Aes128Gcm, "cCOgj5XnbkAoGKhaT/qBqA==").unwrap();
-        let mut protocol = Protocol::new(key).unwrap();
-        let mut client_codec = Sip022::new(
-            Method::Blake3Aes128Gcm,
-            &[
-                0x70, 0x23, 0xa0, 0x8f, 0x95, 0xe7, 0x6e, 0x40, 0x28, 0x18, 0xa8, 0x5a, 0x4f, 0xfa,
-                0x81, 0xa8,
-            ],
-        )
-        .unwrap();
-
-        let target = Address::from_host_port("127.0.0.1", 8080).unwrap();
-        let pkt = client_codec.seal_client(42, 1, &target, b"ping").unwrap();
-
-        assert!(protocol.open_request(&pkt, t0).is_ok());
-        // Replaying at a later timestamp must fail without refreshing activity.
-        assert!(protocol.open_request(&pkt, t1).is_err());
-
-        if let Protocol::Sip022 { sessions, .. } = &mut protocol {
-            assert_eq!(sessions[&42].last_active, t0);
-            sessions.insert(99, Sip022Entry::new(99, PacketWindow::new(), *EPOCH));
-        }
-
-        // Sweep with a 15s idle window: 42 (idle 10s) stays, 99 (idle 20s) is evicted.
-        protocol.sweep_idle(t1, Duration::from_secs(15));
-        if let Protocol::Sip022 { sessions, .. } = &protocol {
-            assert!(!sessions.contains_key(&99));
-            assert!(sessions.contains_key(&42));
-        }
-        assert!(protocol.open_request(&pkt, t1).is_err());
-
-        // While a live Sealer holds Arc<Sip022Session>, sweep must not evict session 42.
-        let sealer = protocol.sealer(42).unwrap();
-        protocol.sweep_idle(t1, Duration::from_secs(5));
-        if let Protocol::Sip022 { sessions, .. } = &protocol {
-            assert!(sessions.contains_key(&42));
-        }
-
-        // Once all flows release the sealer, sweeping with a 5s window evicts session 42.
-        drop(sealer);
-        protocol.sweep_idle(t1, Duration::from_secs(5));
-        if let Protocol::Sip022 { sessions, .. } = &protocol {
-            assert!(!sessions.contains_key(&42));
-        }
     }
 
     #[test]

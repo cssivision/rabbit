@@ -13,7 +13,7 @@ pub fn seal(key: &Key, target: &Address, payload: &[u8]) -> io::Result<Bytes> {
     let seed_len = enc.seed().len();
     let tag_len = key.method().tag_len();
 
-    let mut data = Vec::with_capacity(seed_len + 32 + payload.len() + tag_len);
+    let mut data = Vec::with_capacity(seed_len + target.encoded_len() + payload.len() + tag_len);
     data.extend_from_slice(enc.seed());
     target.encode(&mut data);
     data.extend_from_slice(payload);
