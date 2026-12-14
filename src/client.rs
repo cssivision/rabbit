@@ -29,13 +29,7 @@ impl Client {
     pub async fn serve(self) -> io::Result<()> {
         match self.mode {
             Mode::TcpOnly => {
-                tcp::client::serve(
-                    self.local_addr,
-                    self.server_addr,
-                    self.key,
-                    self.udp_associate_addr,
-                )
-                .await
+                tcp::client::serve(self.local_addr, self.server_addr, self.key, None).await
             }
             Mode::UdpOnly => udp::client::serve(self.local_addr, self.server_addr, self.key).await,
             Mode::TcpAndUdp => {

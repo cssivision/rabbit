@@ -312,7 +312,7 @@ fn tcp_only_listener_rejects_udp_associate() {
                 password: password_for(Method::Blake3Aes128Gcm).to_owned(),
                 method: Method::Blake3Aes128Gcm,
                 mode: Mode::TcpOnly,
-                udp_associate_addr: None,
+                udp_associate_addr: Some("127.0.0.1:2080".parse().unwrap()),
             })?;
 
             drop(client_port);
