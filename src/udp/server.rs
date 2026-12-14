@@ -4,7 +4,7 @@ use std::future::Future;
 use std::io;
 use std::net::SocketAddr;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
@@ -20,7 +20,11 @@ use crate::{CHECK_INTERVAL, IDLE_TIMEOUT};
 
 const MAX_BATCH_PACKETS: usize = 64;
 
-type SessionKey = (SocketAddr, u64);
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum SessionKey {
+    Legacy(SocketAddr),
+    Sip022(u64),
+}
 
 pub(crate) async fn serve(local_addr: SocketAddr, key: Key) -> io::Result<()> {
     let socket = bind_udp(local_addr)?;
@@ -39,6 +43,7 @@ fn dual_stack_addr(target: SocketAddr) -> SocketAddr {
 /// Dropping `Session` cancels `_reply_task` automatically when the spawned task handle is dropped.
 struct Session {
     upstream: Arc<UdpSocket>,
+    peer: Arc<Mutex<SocketAddr>>,
     last_active: AtomicInstant,
     _reply_task: Task<()>,
 }
@@ -52,6 +57,8 @@ impl Session {
     ) -> io::Result<Self> {
         let upstream = Arc::new(bind_udp_upstream()?);
         let last_active = AtomicInstant::new(now);
+        let peer = Arc::new(Mutex::new(peer));
+        let reply_peer = Arc::clone(&peer);
         let reply_task = {
             let upstream = Arc::clone(&upstream);
             let downstream = Arc::clone(downstream);
@@ -84,12 +91,13 @@ impl Session {
                     let sealed = match sealer.seal(&source, &buf[..n]) {
                         Ok(packet) => packet,
                         Err(e) => {
-                            log::debug!("UDP server seal reply to {peer}: {e}");
+                            log::debug!("UDP server seal reply: {e}");
                             continue;
                         }
                     };
-                    if let Err(e) = downstream.send_to(&sealed, peer).await {
-                        log::debug!("UDP server reply to {peer}: {e}");
+                    let dst = *reply_peer.lock().unwrap();
+                    if let Err(e) = downstream.send_to(&sealed, dst).await {
+                        log::debug!("UDP server reply to {dst}: {e}");
                     }
                 }
             })
@@ -97,6 +105,7 @@ impl Session {
 
         Ok(Self {
             upstream,
+            peer,
             last_active,
             _reply_task: reply_task,
         })
@@ -166,8 +175,18 @@ impl Relay {
         let now = Instant::now();
         let (target, session_id, payload) = self.codec.open(&self.buf[..n], now)?;
 
-        let session = match self.sessions.entry((peer, session_id)) {
-            Entry::Occupied(occupied) => occupied.into_mut(),
+        let key = match &self.codec {
+            Codec::Legacy(_) => SessionKey::Legacy(peer),
+            Codec::Sip022(_) => SessionKey::Sip022(session_id),
+        };
+        let session = match self.sessions.entry(key) {
+            Entry::Occupied(occupied) => {
+                let session = occupied.into_mut();
+                if matches!(key, SessionKey::Sip022(_)) {
+                    *session.peer.lock().unwrap() = peer;
+                }
+                session
+            }
             Entry::Vacant(vacant) => {
                 let sealer = self.codec.sealer(session_id)?;
                 vacant.insert(Session::connect(sealer, &self.socket, peer, now)?)
@@ -244,8 +263,8 @@ mod tests {
 
             let stale_peer = SocketAddr::from((Ipv4Addr::LOCALHOST, 10_001));
             let active_peer = SocketAddr::from((Ipv4Addr::LOCALHOST, 10_002));
-            let stale_key = (stale_peer, 0);
-            let active_key = (active_peer, 0);
+            let stale_key = SessionKey::Legacy(stale_peer);
+            let active_key = SessionKey::Legacy(active_peer);
 
             let stale = Session::connect(
                 relay.codec.sealer(0).unwrap(),
@@ -366,6 +385,78 @@ mod tests {
             let (src, plain) = opener.open(&buf[..nr]).unwrap();
             assert_eq!(src, Address::Socket(addr_3));
             assert_eq!(&plain[..], b"hole-punch");
+
+            drop(relay_task);
+        });
+    }
+
+    #[test]
+    fn sip022_session_follows_client_source_change_and_keeps_single_upstream_socket() {
+        awak::block_on(async {
+            let server_sock = UdpSocket::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))).unwrap();
+            let server_addr = server_sock.local_addr().unwrap();
+            let target = UdpSocket::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))).unwrap();
+            let target_addr = target.local_addr().unwrap();
+            let client_a = UdpSocket::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))).unwrap();
+            let client_b = UdpSocket::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))).unwrap();
+            let client_c = UdpSocket::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))).unwrap();
+
+            let key = Key::new(Method::Blake3Aes128Gcm, PSK16).unwrap();
+            let (sealer, mut opener) = sip022::client_pair(&key).unwrap();
+            let relay = Relay::new(server_sock, key).unwrap();
+            let relay_task = awak::spawn(relay);
+
+            let target_addr = Address::Socket(target_addr);
+            let pkt_a = sealer.seal(&target_addr, b"from-a").unwrap();
+            let pkt_b = sealer.seal(&target_addr, b"from-b").unwrap();
+            let mut buf = [0u8; 256];
+
+            client_a.send_to(&pkt_a, server_addr).await.unwrap();
+            let (n, mapped_a) = timeout(Duration::from_secs(1), target.recv_from(&mut buf))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(&buf[..n], b"from-a");
+
+            // Same SIP022 session from a new client source port must reuse the NAT socket.
+            client_b.send_to(&pkt_b, server_addr).await.unwrap();
+            let (n, mapped_b) = timeout(Duration::from_secs(1), target.recv_from(&mut buf))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(&buf[..n], b"from-b");
+            assert_eq!(mapped_b, mapped_a);
+
+            target.send_to(b"reply-b", mapped_b).await.unwrap();
+            let (n, _) = timeout(Duration::from_secs(1), client_b.recv_from(&mut buf))
+                .await
+                .unwrap()
+                .unwrap();
+            let (src, plain) = opener.open(&buf[..n]).unwrap();
+            assert_eq!(src, target_addr);
+            assert_eq!(&plain[..], b"reply-b");
+
+            // The old client address must no longer receive replies.
+            assert!(
+                timeout(Duration::from_millis(100), client_a.recv_from(&mut buf))
+                    .await
+                    .is_err()
+            );
+
+            // A replayed packet from another source must not move the reply destination.
+            client_c.send_to(&pkt_b, server_addr).await.unwrap();
+            target.send_to(b"reply-b-2", mapped_b).await.unwrap();
+            let (n, _) = timeout(Duration::from_secs(1), client_b.recv_from(&mut buf))
+                .await
+                .unwrap()
+                .unwrap();
+            let (_, plain) = opener.open(&buf[..n]).unwrap();
+            assert_eq!(&plain[..], b"reply-b-2");
+            assert!(
+                timeout(Duration::from_millis(100), client_c.recv_from(&mut buf))
+                    .await
+                    .is_err()
+            );
 
             drop(relay_task);
         });
