@@ -2,7 +2,7 @@ use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::io;
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, ready};
@@ -16,7 +16,7 @@ use bytes::Bytes;
 use super::{AtomicInstant, Codec, MAX_PAYLOAD, MAX_PENDING_PACKETS, RECV_SIZE, Sealer};
 use crate::addr::Address;
 use crate::cipher::Key;
-use crate::net::{bind_udp, bind_udp_upstream};
+use crate::net::bind_udp;
 use crate::{CHECK_INTERVAL, IDLE_TIMEOUT};
 
 const MAX_BATCH_PACKETS: usize = 64;
@@ -64,7 +64,7 @@ impl Session {
         peer: SocketAddr,
         now: Instant,
     ) -> io::Result<Self> {
-        let upstream = Arc::new(bind_udp_upstream()?);
+        let upstream = Arc::new(bind_udp((Ipv6Addr::UNSPECIFIED, 0).into())?);
         let last_active = AtomicInstant::new(now);
         let peer = Arc::new(Mutex::new(peer));
         let reply_peer = Arc::clone(&peer);

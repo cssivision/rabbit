@@ -16,7 +16,7 @@ use bytes::{BufMut, Bytes};
 use super::{AtomicInstant, MAX_PAYLOAD, MAX_PENDING_PACKETS, RECV_SIZE, Sealer, client_session};
 use crate::addr::Address;
 use crate::cipher::Key;
-use crate::net::{bind_udp, open_udp_upstream};
+use crate::net::{bind_udp, connect_udp};
 use crate::{CHECK_INTERVAL, IDLE_TIMEOUT};
 
 const MAX_BATCH_PACKETS: usize = 64;
@@ -48,7 +48,7 @@ impl Session {
         now: Instant,
     ) -> io::Result<Self> {
         let (sealer, mut opener) = client_session(key)?;
-        let upstream = Arc::new(open_udp_upstream(server_addr)?);
+        let upstream = Arc::new(connect_udp(server_addr)?);
         let last_active = AtomicInstant::new(now);
         let reply_task = {
             let upstream = Arc::clone(&upstream);

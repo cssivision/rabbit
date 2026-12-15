@@ -34,7 +34,7 @@ pub(super) struct Dialer {
 }
 
 impl Dialer {
-    fn new(server_addr: SocketAddr, key: Key) -> Self {
+    pub(super) fn new(server_addr: SocketAddr, key: Key) -> Self {
         Self { server_addr, key }
     }
 
