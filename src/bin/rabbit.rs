@@ -10,7 +10,10 @@ fn main() -> io::Result<()> {
     awak::block_on(async {
         let cfg = parse_args("rabbit")
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid configuration"))?;
-        log::info!("config: \n{}", toml::ser::to_string_pretty(&cfg).unwrap());
+        log::info!(
+            "config: \n{}",
+            toml::ser::to_string_pretty(&cfg).map_err(io::Error::other)?
+        );
 
         let clients: Vec<Client> = cfg
             .client

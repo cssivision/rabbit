@@ -54,7 +54,7 @@ impl Header {
 
     fn decode(self, mut cursor: &[u8]) -> io::Result<(Address, &[u8])> {
         let expected_type = self.packet_type();
-        let actual_type = take(&mut cursor, 1)?[0];
+        let [actual_type] = take_array(&mut cursor)?;
         if actual_type != expected_type {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -80,7 +80,7 @@ impl Header {
             ));
         }
 
-        let pad_len = u16::from_be_bytes(take(&mut cursor, 2)?.try_into().unwrap()) as usize;
+        let pad_len = u16::from_be_bytes(take_array(&mut cursor)?) as usize;
         take(&mut cursor, pad_len)?;
         let (consumed, addr) = Address::decode(cursor)?;
         Ok((addr, &cursor[consumed..]))
@@ -185,10 +185,10 @@ impl Cipher {
                 }
                 let (nonce, body) = packet.split_at_mut(CHACHA_NONCE_LEN);
                 let plain_len = aead.open_in_place(nonce, body)?;
-                let plaintext = &body[..plain_len];
-                let session_id = u64::from_be_bytes(plaintext[..8].try_into().unwrap());
-                let packet_id = u64::from_be_bytes(plaintext[8..16].try_into().unwrap());
-                let (addr, payload) = header.decode(&plaintext[16..])?;
+                let mut cursor = &body[..plain_len];
+                let session_id = take_u64(&mut cursor)?;
+                let packet_id = take_u64(&mut cursor)?;
+                let (addr, payload) = header.decode(cursor)?;
                 Ok((session_id, packet_id, addr, payload, None))
             }
             Self::AesGcm {
@@ -410,19 +410,29 @@ pub(super) fn client_pair(key: &Key) -> io::Result<(Sealer, Opener)> {
 }
 
 fn take<'a>(cursor: &mut &'a [u8], n: usize) -> io::Result<&'a [u8]> {
-    if cursor.len() < n {
+    let Some((head, tail)) = cursor.split_at_checked(n) else {
         return Err(io::Error::new(
             io::ErrorKind::UnexpectedEof,
             "packet too short",
         ));
-    }
-    let (head, tail) = cursor.split_at(n);
+    };
     *cursor = tail;
     Ok(head)
 }
 
+fn take_array<const N: usize>(cursor: &mut &[u8]) -> io::Result<[u8; N]> {
+    let Some((head, tail)) = cursor.split_first_chunk::<N>() else {
+        return Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "packet too short",
+        ));
+    };
+    *cursor = tail;
+    Ok(*head)
+}
+
 fn take_u64(cursor: &mut &[u8]) -> io::Result<u64> {
-    Ok(u64::from_be_bytes(take(cursor, 8)?.try_into().unwrap()))
+    Ok(u64::from_be_bytes(take_array(cursor)?))
 }
 
 fn unix_secs() -> u64 {

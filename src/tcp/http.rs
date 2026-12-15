@@ -160,19 +160,17 @@ fn forward_request(req: Request<Incoming>) -> Option<(Address, Request<Incoming>
 
 fn into_response(response: Response<Incoming>) -> Response<Either<Incoming, Full<Bytes>>> {
     let (parts, body) = response.into_parts();
-    let mut builder = Response::builder().status(parts.status);
-    {
-        let headers = builder.headers_mut().expect("response headers");
-        for (name, value) in parts.headers.iter() {
-            if is_hop_by_hop(name) {
-                continue;
-            }
-            headers.append(name, value.clone());
+    let mut resp = Response::new(Either::Left(body));
+    *resp.status_mut() = parts.status;
+    *resp.version_mut() = parts.version;
+    let headers = resp.headers_mut();
+    for (name, value) in parts.headers.iter() {
+        if is_hop_by_hop(name) {
+            continue;
         }
+        headers.append(name, value.clone());
     }
-    builder
-        .body(Either::Left(body))
-        .expect("response with an upstream body")
+    resp
 }
 
 fn empty_ok() -> Response<Either<Incoming, Full<Bytes>>> {

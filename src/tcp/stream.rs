@@ -58,14 +58,21 @@ impl StreamType {
         max_payload: usize,
         local_seed: &[u8],
     ) -> io::Result<usize> {
-        if header[0] != self as u8 {
+        let Some((head, rest)) = header.split_first_chunk::<9>() else {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "truncated AEAD-2022 header",
+            ));
+        };
+        let [ty, ts @ ..] = *head;
+        if ty != self as u8 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "stream type mismatch",
             ));
         }
 
-        let timestamp = u64::from_be_bytes(header[1..9].try_into().unwrap());
+        let timestamp = u64::from_be_bytes(ts);
         if timestamp.abs_diff(unix_timestamp()) > MAX_MESSAGE_AGE_SECS {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -74,9 +81,14 @@ impl StreamType {
         }
 
         let rest = match self {
-            Self::Request => &header[9..],
+            Self::Request => rest,
             Self::Response => {
-                let (seed, tail) = header[9..].split_at(seed_len);
+                let Some((seed, tail)) = rest.split_at_checked(seed_len) else {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "truncated AEAD-2022 header",
+                    ));
+                };
                 if seed != local_seed {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
@@ -87,7 +99,13 @@ impl StreamType {
             }
         };
 
-        let size = u16::from_be_bytes([rest[0], rest[1]]) as usize;
+        let Some(size_bytes) = rest.first_chunk::<2>() else {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "truncated AEAD-2022 header",
+            ));
+        };
+        let size = u16::from_be_bytes(*size_bytes) as usize;
         if (self == Self::Request && size == 0) || size > max_payload {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -224,21 +242,21 @@ impl Reader {
         }
     }
 
-    fn poll_init_decryptor<S>(
-        &mut self,
+    fn poll_read_seed<S>(
+        key: &Key,
+        peer_seed: &mut [u8],
+        seed_filled: &mut usize,
         cx: &mut Context<'_>,
         stream: &mut S,
-    ) -> Poll<io::Result<bool>>
+    ) -> Poll<io::Result<Option<Decryptor>>>
     where
         S: AsyncRead + Unpin + ?Sized,
     {
-        while self.seed_filled < self.peer_seed.len() {
-            let n = ready!(
-                Pin::new(&mut *stream).poll_read(cx, &mut self.peer_seed[self.seed_filled..])
-            )?;
+        while *seed_filled < peer_seed.len() {
+            let n = ready!(Pin::new(&mut *stream).poll_read(cx, &mut peer_seed[*seed_filled..]))?;
             if n == 0 {
-                return if self.seed_filled == 0 {
-                    Poll::Ready(Ok(false))
+                return if *seed_filled == 0 {
+                    Poll::Ready(Ok(None))
                 } else {
                     Poll::Ready(Err(io::Error::new(
                         io::ErrorKind::UnexpectedEof,
@@ -246,10 +264,9 @@ impl Reader {
                     )))
                 };
             }
-            self.seed_filled += n;
+            *seed_filled += n;
         }
-        self.dec = Some(self.key.decryptor(&self.peer_seed));
-        Poll::Ready(Ok(true))
+        Poll::Ready(Ok(Some(key.decryptor(peer_seed))))
     }
 
     fn poll_read<S>(
@@ -265,11 +282,20 @@ impl Reader {
         if dst.is_empty() {
             return Poll::Ready(Ok(0));
         }
-        if self.dec.is_none() && !ready!(self.poll_init_decryptor(cx, stream))? {
-            return Poll::Ready(Ok(0));
-        }
+        let dec = match &mut self.dec {
+            Some(dec) => dec,
+            None => match ready!(Self::poll_read_seed(
+                &self.key,
+                &mut self.peer_seed,
+                &mut self.seed_filled,
+                cx,
+                stream,
+            ))? {
+                Some(dec) => self.dec.insert(dec),
+                None => return Poll::Ready(Ok(0)),
+            },
+        };
 
-        let dec = self.dec.as_mut().expect("decryptor initialized");
         match &mut self.decoder {
             Decoder::Stream => {
                 let n = ready!(Pin::new(stream).poll_read(cx, dst))?;
