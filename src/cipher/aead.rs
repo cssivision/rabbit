@@ -40,27 +40,33 @@ impl AeadCipher {
         Self::aws_lc(algorithm, &derived[..key_len])
     }
 
-    fn new_hkdf_subkey(method: Method, master_key: &[u8], salt: &[u8]) -> Self {
+    pub(crate) fn new_hkdf_subkey(
+        method: Method,
+        master_key: &[u8],
+        salt: &[u8],
+    ) -> io::Result<Self> {
         let mut subkey = [0u8; 32];
         let subkey = &mut subkey[..master_key.len()];
-        hkdf_sha1(master_key, salt, AEAD_SUBKEY_INFO, subkey)
-            .expect("HKDF-SHA1 key derivation failed");
+        hkdf_sha1(master_key, salt, AEAD_SUBKEY_INFO, subkey)?;
 
         match method {
-            Method::Aes128Gcm => Self::aws_lc(&aws_lc_rs::aead::AES_128_GCM, subkey).unwrap(),
-            Method::Aes192Gcm => Self::aws_lc(&aws_lc_rs::aead::AES_192_GCM, subkey).unwrap(),
-            Method::Aes256Gcm => Self::aws_lc(&aws_lc_rs::aead::AES_256_GCM, subkey).unwrap(),
+            Method::Aes128Gcm => Self::aws_lc(&aws_lc_rs::aead::AES_128_GCM, subkey),
+            Method::Aes192Gcm => Self::aws_lc(&aws_lc_rs::aead::AES_192_GCM, subkey),
+            Method::Aes256Gcm => Self::aws_lc(&aws_lc_rs::aead::AES_256_GCM, subkey),
             Method::ChaCha20IetfPoly1305 => {
-                Self::aws_lc(&aws_lc_rs::aead::CHACHA20_POLY1305, subkey).unwrap()
+                Self::aws_lc(&aws_lc_rs::aead::CHACHA20_POLY1305, subkey)
             }
             Method::ChaCha20Poly1305 => {
-                let key = chacha20poly1305::Key::try_from(&*subkey).expect("invalid key length");
-                Self::ChaChaLegacy(chacha20poly1305::ChaChaPoly1305::<ChaCha20Legacy, U8>::new(
-                    &key,
-                ))
+                let cipher =
+                    chacha20poly1305::ChaChaPoly1305::<ChaCha20Legacy, U8>::new_from_slice(subkey)
+                        .map_err(|e| io::Error::other(e.to_string()))?;
+                Ok(Self::ChaChaLegacy(cipher))
             }
-            Method::XChaCha20IetfPoly1305 => Self::new_xchacha(subkey).expect("invalid key length"),
-            _ => unreachable!("non-HKDF AEAD method"),
+            Method::XChaCha20IetfPoly1305 => Self::new_xchacha(subkey),
+            _ => Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("{method:?} is not an HKDF AEAD method"),
+            )),
         }
     }
 
@@ -70,7 +76,7 @@ impl AeadCipher {
         Ok(Self::AwsLc(LessSafeKey::new(unbound)))
     }
 
-    fn nonce_len(&self) -> usize {
+    pub(crate) fn nonce_len(&self) -> usize {
         match self {
             Self::AwsLc(_) => 12,
             Self::ChaChaLegacy(_) => 8,
@@ -155,7 +161,7 @@ pub(super) fn build(
     let cipher = if method.is_aead2022() {
         AeadCipher::new_blake3_subkey(method, key, seed).expect("invalid 2022 AEAD key")
     } else {
-        AeadCipher::new_hkdf_subkey(method, key, seed)
+        AeadCipher::new_hkdf_subkey(method, key, seed).expect("invalid HKDF AEAD key")
     };
     let nonce_len = cipher.nonce_len();
     Box::new(StatefulAead {

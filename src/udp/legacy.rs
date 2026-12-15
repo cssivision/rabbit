@@ -2,31 +2,45 @@
 
 use std::io;
 
-use bytes::Bytes;
-
 use crate::addr::Address;
-use crate::cipher::Key;
+use crate::cipher::{AeadCipher, Key};
 
-/// Seal a single UDP datagram with a fresh random seed (`seed | address | payload [| tag]`).
-pub(super) fn seal(key: &Key, target: &Address, payload: &[u8]) -> io::Result<Bytes> {
-    let mut enc = key.encryptor();
-    let seed_len = enc.seed().len();
-    let tag_len = key.method().tag_len();
+/// Seal a single UDP datagram into `dst` with a fresh random seed (`seed | address | payload [| tag]`).
+pub(super) fn seal(
+    key: &Key,
+    target: &Address,
+    payload: &[u8],
+    dst: &mut Vec<u8>,
+) -> io::Result<()> {
+    let method = key.method();
+    let seed_len = method.seed_len();
+    let tag_len = method.tag_len();
 
-    let mut data = Vec::with_capacity(seed_len + target.encoded_len() + payload.len() + tag_len);
-    data.extend_from_slice(enc.seed());
-    target.encode(&mut data);
-    data.extend_from_slice(payload);
-    if tag_len > 0 {
-        data.resize(data.len() + tag_len, 0);
+    dst.clear();
+    dst.reserve(seed_len + target.encoded_len() + payload.len() + tag_len);
+
+    if method.is_aead() {
+        dst.resize(seed_len, 0);
+        rand::fill(&mut dst[..seed_len]);
+        target.encode(dst);
+        dst.extend_from_slice(payload);
+        dst.resize(dst.len() + tag_len, 0);
+
+        let (seed, body) = dst.split_at_mut(seed_len);
+        let cipher = AeadCipher::new_hkdf_subkey(method, key.as_bytes(), seed)?;
+        let nonce = [0u8; 24];
+        cipher.seal_in_place(&nonce[..cipher.nonce_len()], body)
+    } else {
+        let mut enc = key.encryptor();
+        dst.extend_from_slice(enc.seed());
+        target.encode(dst);
+        dst.extend_from_slice(payload);
+        enc.seal_in_place(&mut dst[seed_len..])
     }
-
-    enc.seal_in_place(&mut data[seed_len..])?;
-    Ok(Bytes::from(data))
 }
 
-/// Open a single UDP datagram, verifying its tag (if AEAD) and decoding its target address.
-pub(super) fn open(key: &Key, packet: &[u8]) -> io::Result<(Address, Bytes)> {
+/// Open a single UDP datagram in place, verifying its tag (if AEAD) and decoding its target address.
+pub(super) fn open<'a>(key: &Key, packet: &'a mut [u8]) -> io::Result<(Address, &'a [u8])> {
     let method = key.method();
     let seed_len = method.seed_len();
     let tag_len = method.tag_len();
@@ -38,13 +52,20 @@ pub(super) fn open(key: &Key, packet: &[u8]) -> io::Result<(Address, Bytes)> {
         ));
     }
 
-    let mut dec = key.decryptor(&packet[..seed_len]);
-    let mut body = packet[seed_len..].to_vec();
-    dec.open_in_place(&mut body)?;
-    body.truncate(body.len() - tag_len);
+    let (seed, body) = packet.split_at_mut(seed_len);
+    let plain = if method.is_aead() {
+        let cipher = AeadCipher::new_hkdf_subkey(method, key.as_bytes(), seed)?;
+        let nonce = [0u8; 24];
+        let plain_len = cipher.open_in_place(&nonce[..cipher.nonce_len()], body)?;
+        &body[..plain_len]
+    } else {
+        let mut dec = key.decryptor(seed);
+        dec.open_in_place(body)?;
+        &body[..]
+    };
 
-    let (consumed, target) = Address::decode(&body)?;
-    Ok((target, Bytes::from(body).slice(consumed..)))
+    let (consumed, target) = Address::decode(plain)?;
+    Ok((target, &plain[consumed..]))
 }
 
 #[cfg(test)]
@@ -58,13 +79,22 @@ mod tests {
             .parse::<std::net::SocketAddr>()
             .unwrap()
             .into();
-        for method in [Method::Aes128Gcm, Method::Aes256Cfb, Method::ChaCha20Ietf] {
+        let mut wire = Vec::new();
+        for method in [
+            Method::Aes128Gcm,
+            Method::ChaCha20Poly1305,
+            Method::XChaCha20IetfPoly1305,
+            Method::Aes256Cfb,
+            Method::ChaCha20Ietf,
+        ] {
             let key = Key::new(method, "password").unwrap();
-            let payload = b"hello legacy udp";
-            let datagram = seal(&key, &target, payload).unwrap();
-            let (decoded_target, body) = open(&key, &datagram).unwrap();
-            assert_eq!(decoded_target, target);
-            assert_eq!(&body[..], payload);
+            for payload in [&b"hello legacy udp"[..], &b"x"[..], &[0xab; 1024]] {
+                seal(&key, &target, payload, &mut wire).unwrap();
+                let mut recv = wire.clone();
+                let (decoded_target, body) = open(&key, &mut recv).unwrap();
+                assert_eq!(decoded_target, target);
+                assert_eq!(body, payload);
+            }
         }
     }
 }

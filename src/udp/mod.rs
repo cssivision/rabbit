@@ -8,7 +8,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 
-use bytes::Bytes;
 pub(crate) use server::serve;
 
 use crate::addr::Address;
@@ -16,6 +15,7 @@ use crate::cipher::Key;
 
 const MAX_PAYLOAD: usize = 65_507;
 const RECV_SIZE: usize = 65_536;
+const MAX_PENDING_PACKETS: usize = 64;
 
 static EPOCH: LazyLock<Instant> = LazyLock::new(Instant::now);
 
@@ -50,10 +50,10 @@ enum Sealer {
 }
 
 impl Sealer {
-    fn seal(&self, addr: &Address, payload: &[u8]) -> io::Result<Bytes> {
+    fn seal(&self, addr: &Address, payload: &[u8], dst: &mut Vec<u8>) -> io::Result<()> {
         match self {
-            Self::Legacy(key) => legacy::seal(key, addr, payload),
-            Self::Sip022(session) => session.seal(addr, payload),
+            Self::Legacy(key) => legacy::seal(key, addr, payload, dst),
+            Self::Sip022(session) => session.seal(addr, payload, dst),
         }
     }
 }
@@ -65,7 +65,7 @@ enum Opener {
 }
 
 impl Opener {
-    fn open(&mut self, packet: &[u8]) -> io::Result<(Address, Bytes)> {
+    fn open<'a>(&mut self, packet: &'a mut [u8]) -> io::Result<(Address, &'a [u8])> {
         match self {
             Self::Legacy(key) => legacy::open(key, packet),
             Self::Sip022(session) => session.open(packet),
@@ -97,7 +97,11 @@ impl Codec {
         }
     }
 
-    fn open(&mut self, packet: &[u8], now: Instant) -> io::Result<(Address, u64, Bytes)> {
+    fn open<'a>(
+        &mut self,
+        packet: &'a mut [u8],
+        now: Instant,
+    ) -> io::Result<(Address, u64, &'a [u8])> {
         match self {
             Self::Legacy(key) => {
                 let (target, payload) = legacy::open(key, packet)?;

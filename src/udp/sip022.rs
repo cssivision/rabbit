@@ -7,8 +7,6 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use bytes::Bytes;
-
 use crate::addr::Address;
 use crate::cipher::{AeadCipher, BlockCipher, Key, Method, TAG_LEN};
 
@@ -54,8 +52,7 @@ impl Header {
         buf.extend_from_slice(payload);
     }
 
-    fn decode(self, plaintext: Bytes, offset: usize) -> io::Result<(Address, Bytes)> {
-        let mut cursor = &plaintext[offset..];
+    fn decode(self, mut cursor: &[u8]) -> io::Result<(Address, &[u8])> {
         let expected_type = self.packet_type();
         let actual_type = take(&mut cursor, 1)?[0];
         if actual_type != expected_type {
@@ -86,7 +83,7 @@ impl Header {
         let pad_len = u16::from_be_bytes(take(&mut cursor, 2)?.try_into().unwrap()) as usize;
         take(&mut cursor, pad_len)?;
         let (consumed, addr) = Address::decode(cursor)?;
-        Ok((addr, plaintext.slice_ref(&cursor[consumed..])))
+        Ok((addr, &cursor[consumed..]))
     }
 }
 
@@ -94,6 +91,8 @@ enum Cipher {
     AesGcm { key: Key, header: BlockCipher },
     XChaCha(AeadCipher),
 }
+
+type Opened<'a> = (u64, u64, Address, &'a [u8], Option<AeadCipher>);
 
 impl Cipher {
     fn new(key: &Key) -> io::Result<Self> {
@@ -124,6 +123,7 @@ impl Cipher {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn seal(
         &self,
         session_id: u64,
@@ -132,24 +132,25 @@ impl Cipher {
         header: Header,
         addr: &Address,
         payload: &[u8],
-    ) -> io::Result<Bytes> {
+        dst: &mut Vec<u8>,
+    ) -> io::Result<()> {
         let body_len = header.fixed_len() + addr.encoded_len() + payload.len();
+        dst.clear();
         match self {
             Self::XChaCha(aead) => {
-                let mut packet = Vec::with_capacity(CHACHA_NONCE_LEN + 16 + body_len + TAG_LEN);
-                packet.resize(CHACHA_NONCE_LEN, 0);
-                rand::fill(&mut packet[..CHACHA_NONCE_LEN]);
-                packet.extend_from_slice(&session_id.to_be_bytes());
-                packet.extend_from_slice(&packet_id.to_be_bytes());
-                header.encode(&mut packet, addr, payload);
-                packet.resize(packet.len() + TAG_LEN, 0);
+                dst.reserve(CHACHA_NONCE_LEN + 16 + body_len + TAG_LEN);
+                dst.resize(CHACHA_NONCE_LEN, 0);
+                rand::fill(&mut dst[..CHACHA_NONCE_LEN]);
+                dst.extend_from_slice(&session_id.to_be_bytes());
+                dst.extend_from_slice(&packet_id.to_be_bytes());
+                header.encode(dst, addr, payload);
+                dst.resize(dst.len() + TAG_LEN, 0);
 
-                let (nonce, body) = packet.split_at_mut(CHACHA_NONCE_LEN);
-                aead.seal_in_place(nonce, body)?;
-                Ok(Bytes::from(packet))
+                let (nonce, body) = dst.split_at_mut(CHACHA_NONCE_LEN);
+                aead.seal_in_place(nonce, body)
             }
             Self::AesGcm { header: block, .. } => {
-                let mut packet = Vec::with_capacity(AES_HEADER_LEN + body_len + TAG_LEN);
+                dst.reserve(AES_HEADER_LEN + body_len + TAG_LEN);
                 let mut hdr = [0u8; AES_HEADER_LEN];
                 hdr[..8].copy_from_slice(&session_id.to_be_bytes());
                 hdr[8..].copy_from_slice(&packet_id.to_be_bytes());
@@ -157,24 +158,23 @@ impl Cipher {
                 nonce.copy_from_slice(&hdr[4..16]);
                 block.encrypt(&mut hdr);
 
-                packet.extend_from_slice(&hdr);
-                header.encode(&mut packet, addr, payload);
-                packet.resize(packet.len() + TAG_LEN, 0);
+                dst.extend_from_slice(&hdr);
+                header.encode(dst, addr, payload);
+                dst.resize(dst.len() + TAG_LEN, 0);
 
                 subkey
                     .expect("AES-GCM requires session subkey")
-                    .seal_in_place(&nonce, &mut packet[AES_HEADER_LEN..])?;
-                Ok(Bytes::from(packet))
+                    .seal_in_place(&nonce, &mut dst[AES_HEADER_LEN..])
             }
         }
     }
 
-    fn open<'a>(
+    fn open<'a, 'k>(
         &self,
-        packet: &[u8],
+        packet: &'a mut [u8],
         header: Header,
-        cached: impl FnOnce(u64) -> Option<&'a AeadCipher>,
-    ) -> io::Result<(u64, u64, Address, Bytes, Option<AeadCipher>)> {
+        cached: impl FnOnce(u64) -> Option<&'k AeadCipher>,
+    ) -> io::Result<Opened<'a>> {
         match self {
             Self::XChaCha(aead) => {
                 if packet.len() < CHACHA_NONCE_LEN + 16 + header.fixed_len() + TAG_LEN {
@@ -183,13 +183,12 @@ impl Cipher {
                         "packet too short",
                     ));
                 }
-                let mut body = packet[CHACHA_NONCE_LEN..].to_vec();
-                let plain_len = aead.open_in_place(&packet[..CHACHA_NONCE_LEN], &mut body)?;
-                body.truncate(plain_len);
-                let plaintext = Bytes::from(body);
+                let (nonce, body) = packet.split_at_mut(CHACHA_NONCE_LEN);
+                let plain_len = aead.open_in_place(nonce, body)?;
+                let plaintext = &body[..plain_len];
                 let session_id = u64::from_be_bytes(plaintext[..8].try_into().unwrap());
                 let packet_id = u64::from_be_bytes(plaintext[8..16].try_into().unwrap());
-                let (addr, payload) = header.decode(plaintext, 16)?;
+                let (addr, payload) = header.decode(&plaintext[16..])?;
                 Ok((session_id, packet_id, addr, payload, None))
             }
             Self::AesGcm {
@@ -202,29 +201,28 @@ impl Cipher {
                         "packet too short",
                     ));
                 }
+                let (hdr, body) = packet.split_at_mut(AES_HEADER_LEN);
                 let mut block = [0u8; AES_HEADER_LEN];
-                block.copy_from_slice(&packet[..AES_HEADER_LEN]);
+                block.copy_from_slice(hdr);
                 block_cipher.decrypt(&mut block);
                 let session_id = u64::from_be_bytes(block[..8].try_into().unwrap());
                 let packet_id = u64::from_be_bytes(block[8..16].try_into().unwrap());
                 let mut nonce = [0u8; 12];
                 nonce.copy_from_slice(&block[4..16]);
 
-                let mut body = packet[AES_HEADER_LEN..].to_vec();
                 let (plain_len, derived) = match cached(session_id) {
-                    Some(subkey) => (subkey.open_in_place(&nonce, &mut body)?, None),
+                    Some(subkey) => (subkey.open_in_place(&nonce, body)?, None),
                     None => {
                         let subkey = AeadCipher::new_blake3_subkey(
                             key.method(),
                             key.as_bytes(),
                             &session_id.to_be_bytes(),
                         )?;
-                        let len = subkey.open_in_place(&nonce, &mut body)?;
+                        let len = subkey.open_in_place(&nonce, body)?;
                         (len, Some(subkey))
                     }
                 };
-                body.truncate(plain_len);
-                let (addr, payload) = header.decode(Bytes::from(body), 0)?;
+                let (addr, payload) = header.decode(&body[..plain_len])?;
                 Ok((session_id, packet_id, addr, payload, derived))
             }
         }
@@ -264,7 +262,7 @@ impl Sealer {
         })
     }
 
-    pub(super) fn seal(&self, addr: &Address, payload: &[u8]) -> io::Result<Bytes> {
+    pub(super) fn seal(&self, addr: &Address, payload: &[u8], dst: &mut Vec<u8>) -> io::Result<()> {
         let packet_id = self.next_packet_id.fetch_add(1, Ordering::Relaxed);
         self.cipher.seal(
             self.session_id,
@@ -273,6 +271,7 @@ impl Sealer {
             self.header,
             addr,
             payload,
+            dst,
         )
     }
 }
@@ -309,7 +308,7 @@ impl Opener {
             .and_then(|p| p.subkey.as_ref())
     }
 
-    pub(super) fn open(&mut self, packet: &[u8]) -> io::Result<(Address, Bytes)> {
+    pub(super) fn open<'a>(&mut self, packet: &'a mut [u8]) -> io::Result<(Address, &'a [u8])> {
         let header = Header::Server(self.client_session_id);
         let (server_session_id, packet_id, source, payload, new_key) =
             self.cipher
@@ -358,11 +357,11 @@ impl Server {
         })
     }
 
-    pub(super) fn open(
+    pub(super) fn open<'a>(
         &mut self,
-        packet: &[u8],
+        packet: &'a mut [u8],
         now: Instant,
-    ) -> io::Result<(Address, u64, Bytes)> {
+    ) -> io::Result<(Address, u64, &'a [u8])> {
         let (session_id, packet_id, target, payload, new_key) =
             self.cipher.open(packet, Header::Client, |id| {
                 self.sessions.get(&id).and_then(|s| s.inbound_key.as_ref())
@@ -503,6 +502,12 @@ mod tests {
     const PSK16: &str = "cCOgj5XnbkAoGKhaT/qBqA==";
     const PSK32: &str = "Lc3+5p2N+vP0fP5p2N+vP0fP5p2N+vP0fP5p2N+vP0c=";
 
+    fn seal_vec(sealer: &Sealer, addr: &Address, payload: &[u8]) -> Vec<u8> {
+        let mut buf = Vec::new();
+        sealer.seal(addr, payload, &mut buf).unwrap();
+        buf
+    }
+
     #[test]
     fn client_and_server_round_trip_across_2022_methods() {
         for (method, pass) in [
@@ -516,18 +521,19 @@ mod tests {
             let mut server = Server::new(&key).unwrap();
             let target = Address::from_host_port("example.com", 8080).unwrap();
 
-            let req = sealer.seal(&target, b"ping").unwrap();
-            let (decoded_target, sid, body) = server.open(&req, Instant::now()).unwrap();
+            let mut req = seal_vec(&sealer, &target, b"ping");
+            let (decoded_target, sid, body) = server.open(&mut req, Instant::now()).unwrap();
             assert_eq!(decoded_target, target);
             assert_eq!(sid, sealer.session_id);
-            assert_eq!(&body[..], b"ping");
+            assert_eq!(body, b"ping");
 
-            let reply = server.sealer(sid).unwrap().seal(&target, b"pong").unwrap();
-            assert!(other_opener.open(&reply).is_err());
+            let reply = seal_vec(&server.sealer(sid).unwrap(), &target, b"pong");
+            assert!(other_opener.open(&mut reply.clone()).is_err());
 
-            let (source, payload) = opener.open(&reply).unwrap();
+            let mut reply_buf = reply;
+            let (source, payload) = opener.open(&mut reply_buf).unwrap();
             assert_eq!(source, target);
-            assert_eq!(&payload[..], b"pong");
+            assert_eq!(payload, b"pong");
             assert!(opener.previous.is_none());
             assert_eq!(
                 opener.current.as_ref().unwrap().subkey.is_some(),
@@ -548,31 +554,27 @@ mod tests {
             let mut server_2 = Server::new(&key).unwrap();
             let target = Address::from_host_port("127.0.0.1", 5353).unwrap();
 
-            let req = sealer.seal(&target, b"q").unwrap();
-            let (_, sid, _) = server_1.open(&req, Instant::now()).unwrap();
-            let (_, _, _) = server_2.open(&req, Instant::now()).unwrap();
+            let req = seal_vec(&sealer, &target, b"q");
+            let (_, sid, _) = server_1.open(&mut req.clone(), Instant::now()).unwrap();
+            let (_, _, _) = server_2.open(&mut req.clone(), Instant::now()).unwrap();
 
-            let reply_s1_1 = server_1.sealer(sid).unwrap().seal(&target, b"r1").unwrap();
-            let reply_s1_2 = server_1
-                .sealer(sid)
-                .unwrap()
-                .seal(&target, b"r1-late")
-                .unwrap();
-            let reply_s2_1 = server_2.sealer(sid).unwrap().seal(&target, b"r2").unwrap();
+            let reply_s1_1 = seal_vec(&server_1.sealer(sid).unwrap(), &target, b"r1");
+            let reply_s1_2 = seal_vec(&server_1.sealer(sid).unwrap(), &target, b"r1-late");
+            let reply_s2_1 = seal_vec(&server_2.sealer(sid).unwrap(), &target, b"r2");
 
-            assert_eq!(opener.open(&reply_s1_1).unwrap().1, &b"r1"[..]);
+            assert_eq!(opener.open(&mut reply_s1_1.clone()).unwrap().1, b"r1");
             // Direct replay on server_1 session must fail.
-            assert!(opener.open(&reply_s1_1).is_err());
+            assert!(opener.open(&mut reply_s1_1.clone()).is_err());
 
             // Reply from rotated server_2 shifts server_1 to `previous` while keeping both windows.
-            assert_eq!(opener.open(&reply_s2_1).unwrap().1, &b"r2"[..]);
+            assert_eq!(opener.open(&mut reply_s2_1.clone()).unwrap().1, b"r2");
             assert!(opener.current.is_some() && opener.previous.is_some());
-            assert!(opener.open(&reply_s1_1).is_err());
-            assert!(opener.open(&reply_s2_1).is_err());
+            assert!(opener.open(&mut reply_s1_1.clone()).is_err());
+            assert!(opener.open(&mut reply_s2_1.clone()).is_err());
 
             // Late out-of-order reply from previous server_1 still succeeds once.
-            assert_eq!(opener.open(&reply_s1_2).unwrap().1, &b"r1-late"[..]);
-            assert!(opener.open(&reply_s1_2).is_err());
+            assert_eq!(opener.open(&mut reply_s1_2.clone()).unwrap().1, b"r1-late");
+            assert!(opener.open(&mut reply_s1_2.clone()).is_err());
         }
     }
 
@@ -587,32 +589,32 @@ mod tests {
         let (sealer_b, _) = client_pair(&key).unwrap();
 
         let target = Address::from_host_port("127.0.0.1", 8080).unwrap();
-        let pkt_a = sealer_a.seal(&target, b"ping-a").unwrap();
-        let pkt_b = sealer_b.seal(&target, b"ping-b").unwrap();
+        let pkt_a = seal_vec(&sealer_a, &target, b"ping-a");
+        let mut pkt_b = seal_vec(&sealer_b, &target, b"ping-b");
 
-        let (_, sid_b, _) = server.open(&pkt_b, base).unwrap();
-        let (_, sid_a, _) = server.open(&pkt_a, t0).unwrap();
+        let (_, sid_b, _) = server.open(&mut pkt_b, base).unwrap();
+        let (_, sid_a, _) = server.open(&mut pkt_a.clone(), t0).unwrap();
 
         // Corrupt packet must neither pollute the session table nor allocate outbound state.
-        let mut bad = pkt_a.to_vec();
+        let mut bad = pkt_a.clone();
         bad[0] ^= 0xff;
-        assert!(server.open(&bad, t0).is_err());
+        assert!(server.open(&mut bad, t0).is_err());
         assert_eq!(server.sessions.len(), 2);
 
         // Replaying at a later timestamp must fail without refreshing activity.
-        assert!(server.open(&pkt_a, t1).is_err());
+        assert!(server.open(&mut pkt_a.clone(), t1).is_err());
         assert_eq!(server.sessions[&sid_a].last_active, t0);
 
         // Sweep with a 15s idle window: sid_a (idle 10s) stays, sid_b (idle 20s) is evicted.
         server.sweep_idle(t1, Duration::from_secs(15));
         assert!(!server.sessions.contains_key(&sid_b));
         assert!(server.sessions.contains_key(&sid_a));
-        assert!(server.open(&pkt_a, t1).is_err());
+        assert!(server.open(&mut pkt_a.clone(), t1).is_err());
 
         // While a live flow holds Arc<Sealer>, sweep must not evict sid_a.
         let outbound = server.sealer(sid_a).unwrap();
-        let reply = outbound.seal(&target, b"pong").unwrap();
-        assert_eq!(opener_a.open(&reply).unwrap().1, &b"pong"[..]);
+        let mut reply = seal_vec(&outbound, &target, b"pong");
+        assert_eq!(opener_a.open(&mut reply).unwrap().1, b"pong");
 
         server.sweep_idle(t1, Duration::from_secs(5));
         assert!(server.sessions.contains_key(&sid_a));

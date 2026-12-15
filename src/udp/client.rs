@@ -1,19 +1,19 @@
-use std::collections::HashMap;
 use std::collections::hash_map::Entry;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::io;
 use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::task::{Context, Poll};
+use std::task::{Context, Poll, ready};
 use std::time::{Duration, Instant};
 
 use async_task::Task;
 use awak::net::UdpSocket;
 use awak::time::{Interval, interval_at};
-use bytes::BufMut;
+use bytes::{BufMut, Bytes};
 
-use super::{AtomicInstant, MAX_PAYLOAD, RECV_SIZE, Sealer, client_session};
+use super::{AtomicInstant, MAX_PAYLOAD, MAX_PENDING_PACKETS, RECV_SIZE, Sealer, client_session};
 use crate::addr::Address;
 use crate::cipher::Key;
 use crate::net::{bind_udp, open_udp_upstream};
@@ -34,6 +34,7 @@ pub(crate) async fn serve(
 struct Session {
     upstream: Arc<UdpSocket>,
     sealer: Sealer,
+    pending: VecDeque<Bytes>,
     last_active: AtomicInstant,
     _reply_task: Task<()>,
 }
@@ -60,7 +61,12 @@ impl Session {
                 loop {
                     let n = match upstream.recv(&mut recv_buf).await {
                         Ok(n) => n,
-                        Err(e) if e.kind() == io::ErrorKind::ConnectionRefused => {
+                        Err(e)
+                            if matches!(
+                                e.kind(),
+                                io::ErrorKind::ConnectionRefused | io::ErrorKind::Interrupted
+                            ) =>
+                        {
                             log::debug!("UDP client upstream recv: {e}");
                             continue;
                         }
@@ -70,7 +76,7 @@ impl Session {
                         }
                     };
 
-                    let (source, plain) = match opener.open(&recv_buf[..n]) {
+                    let (source, plain) = match opener.open(&mut recv_buf[..n]) {
                         Ok(v) if v.1.len() <= MAX_PAYLOAD => v,
                         Ok(_) => continue,
                         Err(e) => {
@@ -80,7 +86,7 @@ impl Session {
                     };
 
                     last_active.update(Instant::now());
-                    encode_datagram(&mut send_buf, &source, &plain);
+                    encode_datagram(&mut send_buf, &source, plain);
                     if let Err(e) = downstream.send_to(&send_buf, peer).await {
                         log::debug!("UDP client reply to {peer}: {e}");
                     }
@@ -91,9 +97,64 @@ impl Session {
         Ok(Self {
             upstream,
             sealer,
+            pending: VecDeque::new(),
             last_active,
             _reply_task: reply_task,
         })
+    }
+
+    fn poll_flush(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        while let Some(wire) = self.pending.front() {
+            match ready!(self.upstream.poll_send(cx, wire)) {
+                Ok(_) => {
+                    self.pending.pop_front();
+                }
+                Err(e) if e.kind() == io::ErrorKind::ConnectionRefused => {
+                    log::debug!("UDP client upstream send: {e}");
+                }
+                Err(e) => {
+                    self.pending.clear();
+                    return Poll::Ready(Err(e));
+                }
+            }
+        }
+        Poll::Ready(Ok(()))
+    }
+
+    fn poll_send(
+        &mut self,
+        cx: &mut Context<'_>,
+        target: &Address,
+        payload: &[u8],
+        send_buf: &mut Vec<u8>,
+        now: Instant,
+    ) -> Poll<io::Result<()>> {
+        if self.poll_flush(cx)?.is_pending() {
+            if self.pending.len() >= MAX_PENDING_PACKETS {
+                log::debug!("UDP client send queue full, dropping packet");
+                return Poll::Pending;
+            }
+            self.sealer.seal(target, payload, send_buf)?;
+            self.last_active.update(now);
+            self.pending.push_back(Bytes::copy_from_slice(send_buf));
+            return Poll::Pending;
+        }
+
+        self.sealer.seal(target, payload, send_buf)?;
+        self.last_active.update(now);
+        loop {
+            match self.upstream.poll_send(cx, send_buf) {
+                Poll::Ready(Ok(_)) => return Poll::Ready(Ok(())),
+                Poll::Ready(Err(e)) if e.kind() == io::ErrorKind::ConnectionRefused => {
+                    log::debug!("UDP client upstream send: {e}");
+                }
+                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                Poll::Pending => {
+                    self.pending.push_back(Bytes::copy_from_slice(send_buf));
+                    return Poll::Pending;
+                }
+            }
+        }
     }
 
     fn active(&self, now: Instant, idle: Duration) -> bool {
@@ -107,7 +168,9 @@ struct Relay {
     server_addr: SocketAddr,
     key: Key,
     sessions: HashMap<SocketAddr, Session>,
-    buf: Vec<u8>,
+    stalled: HashSet<SocketAddr>,
+    recv_buf: Vec<u8>,
+    send_buf: Vec<u8>,
     ticks: Interval,
 }
 
@@ -118,7 +181,9 @@ impl Relay {
             server_addr,
             key,
             sessions: HashMap::new(),
-            buf: vec![0; RECV_SIZE],
+            stalled: HashSet::new(),
+            recv_buf: vec![0; RECV_SIZE],
+            send_buf: Vec::new(),
             ticks: interval_at(Instant::now() + CHECK_INTERVAL, CHECK_INTERVAL),
         }
     }
@@ -126,7 +191,7 @@ impl Relay {
     fn poll_recv(&mut self, cx: &mut Context<'_>) -> io::Result<bool> {
         let mut budget = MAX_BATCH_PACKETS;
         while budget > 0 {
-            match self.socket.poll_recv_from(cx, &mut self.buf)? {
+            match self.socket.poll_recv_from(cx, &mut self.recv_buf)? {
                 Poll::Ready(v) => {
                     budget -= 1;
                     if let Err(e) = self.poll_send_to(cx, v) {
@@ -144,7 +209,7 @@ impl Relay {
         cx: &mut Context<'_>,
         (n, peer): (usize, SocketAddr),
     ) -> io::Result<()> {
-        let (target, payload) = decode_datagram(&self.buf[..n])?;
+        let (target, payload) = decode_datagram(&self.recv_buf[..n])?;
         let now = Instant::now();
 
         let session = match self.sessions.entry(peer) {
@@ -157,24 +222,46 @@ impl Relay {
                 now,
             )?),
         };
-        let wire = session.sealer.seal(&target, payload)?;
-        session.last_active.update(now);
 
-        match session.upstream.poll_send(cx, &wire) {
-            Poll::Ready(Ok(_)) | Poll::Pending => Ok(()),
-            Poll::Ready(Err(e)) if e.kind() == io::ErrorKind::ConnectionRefused => {
-                log::debug!("UDP client upstream send: {e}");
+        match session.poll_send(cx, &target, payload, &mut self.send_buf, now) {
+            Poll::Ready(Ok(())) => Ok(()),
+            Poll::Pending => {
+                self.stalled.insert(peer);
                 Ok(())
             }
             Poll::Ready(Err(e)) => {
                 self.sessions.remove(&peer);
+                self.stalled.remove(&peer);
                 Err(e)
             }
         }
     }
 
+    fn poll_stalled(&mut self, cx: &mut Context<'_>) {
+        if self.stalled.is_empty() {
+            return;
+        }
+        self.stalled.retain(|peer| {
+            let Some(session) = self.sessions.get_mut(peer) else {
+                return false;
+            };
+            match session.poll_flush(cx) {
+                Poll::Pending => true,
+                Poll::Ready(Ok(())) => false,
+                Poll::Ready(Err(e)) => {
+                    log::debug!("UDP client upstream send: {e}");
+                    self.sessions.remove(peer);
+                    false
+                }
+            }
+        });
+    }
+
     fn sweep_idle(&mut self, now: Instant, idle: Duration) {
         self.sessions.retain(|_, session| session.active(now, idle));
+        if !self.stalled.is_empty() {
+            self.stalled.retain(|peer| self.sessions.contains_key(peer));
+        }
     }
 }
 
@@ -184,6 +271,7 @@ impl Future for Relay {
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.get_mut();
 
+        this.poll_stalled(cx);
         if this.poll_recv(cx)? {
             cx.waker().wake_by_ref();
         }
@@ -305,10 +393,142 @@ mod tests {
             .unwrap();
             relay.sessions.insert(stale_peer, s1);
             relay.sessions.insert(active_peer, s2);
+            relay.stalled.insert(stale_peer);
+            relay.stalled.insert(active_peer);
 
             relay.sweep_idle(t_late + Duration::from_secs(5), Duration::from_secs(10));
             assert!(!relay.sessions.contains_key(&stale_peer));
             assert!(relay.sessions.contains_key(&active_peer));
+            assert!(!relay.stalled.contains(&stale_peer));
+            assert!(relay.stalled.contains(&active_peer));
+        });
+    }
+
+    #[test]
+    fn stalled_session_flushes_pending_queue_in_fifo_order() {
+        awak::block_on(async {
+            let server_sock = bind_udp((Ipv4Addr::LOCALHOST, 0).into()).unwrap();
+            let server_addr = server_sock.local_addr().unwrap();
+            let local_sock = bind_udp((Ipv4Addr::LOCALHOST, 0).into()).unwrap();
+            let local_addr = local_sock.local_addr().unwrap();
+            let peer_sock = bind_udp((Ipv4Addr::LOCALHOST, 0).into()).unwrap();
+            let peer_addr = peer_sock.local_addr().unwrap();
+
+            let key = Key::new(Method::Blake3Aes128Gcm, "cCOgj5XnbkAoGKhaT/qBqA==").unwrap();
+            let mut server_codec = super::super::Codec::new(key.clone()).unwrap();
+            let mut relay = Relay::new(local_sock, server_addr, key);
+
+            let target = Address::Socket((Ipv4Addr::LOCALHOST, 5353).into());
+            let mut session = Session::connect(
+                &relay.key,
+                &relay.socket,
+                server_addr,
+                peer_addr,
+                Instant::now(),
+            )
+            .unwrap();
+            let mut wire = Vec::new();
+            for seq in 0..MAX_PENDING_PACKETS as u16 {
+                session
+                    .sealer
+                    .seal(&target, &seq.to_be_bytes(), &mut wire)
+                    .unwrap();
+                session.pending.push_back(Bytes::copy_from_slice(&wire));
+            }
+            relay.sessions.insert(peer_addr, session);
+            relay.stalled.insert(peer_addr);
+
+            let relay_task = awak::spawn(relay);
+
+            let mut frame = Vec::new();
+            encode_datagram(
+                &mut frame,
+                &target,
+                &(MAX_PENDING_PACKETS as u16).to_be_bytes(),
+            );
+            peer_sock.send_to(&frame, local_addr).await.unwrap();
+
+            let mut buf = [0u8; 256];
+            for expected in 0..=MAX_PENDING_PACKETS as u16 {
+                let (n, _) =
+                    awak::time::timeout(Duration::from_secs(1), server_sock.recv_from(&mut buf))
+                        .await
+                        .unwrap()
+                        .unwrap();
+                let (decoded_target, _, plain) =
+                    server_codec.open(&mut buf[..n], Instant::now()).unwrap();
+                assert_eq!(decoded_target, target);
+                assert_eq!(plain, &expected.to_be_bytes());
+            }
+
+            drop(relay_task);
+        });
+    }
+
+    #[test]
+    fn connection_refused_retries_without_dropping_packet() {
+        awak::block_on(async {
+            let server_sock = bind_udp((Ipv4Addr::LOCALHOST, 0).into()).unwrap();
+            let server_addr = server_sock.local_addr().unwrap();
+            drop(server_sock);
+
+            let local_sock = Arc::new(bind_udp((Ipv4Addr::LOCALHOST, 0).into()).unwrap());
+            let peer_addr: SocketAddr = (Ipv4Addr::LOCALHOST, 40003).into();
+            let key = Key::new(Method::Blake3Aes128Gcm, "cCOgj5XnbkAoGKhaT/qBqA==").unwrap();
+            let mut server_codec = super::super::Codec::new(key.clone()).unwrap();
+            let target = Address::Socket((Ipv4Addr::LOCALHOST, 5353).into());
+
+            let mut session =
+                Session::connect(&key, &local_sock, server_addr, peer_addr, Instant::now())
+                    .unwrap();
+            let mut send_buf = Vec::new();
+
+            // 1) Direct path: arm ECONNREFUSED while port is closed, rebind, then send directly.
+            std::future::poll_fn(|cx| {
+                session.poll_send(cx, &target, b"dropped-1", &mut send_buf, Instant::now())
+            })
+            .await
+            .unwrap();
+            let server_sock = bind_udp(server_addr).unwrap();
+            std::future::poll_fn(|cx| {
+                session.poll_send(cx, &target, b"direct", &mut send_buf, Instant::now())
+            })
+            .await
+            .unwrap();
+
+            let mut buf = [0u8; 256];
+            let (n, _) =
+                awak::time::timeout(Duration::from_secs(1), server_sock.recv_from(&mut buf))
+                    .await
+                    .unwrap()
+                    .unwrap();
+            let (_, _, plain) = server_codec.open(&mut buf[..n], Instant::now()).unwrap();
+            assert_eq!(plain, b"direct");
+            drop(server_sock);
+
+            // 2) Queued flush path: arm ECONNREFUSED again, rebind, then flush queued packet.
+            std::future::poll_fn(|cx| {
+                session.poll_send(cx, &target, b"dropped-2", &mut send_buf, Instant::now())
+            })
+            .await
+            .unwrap();
+            let server_sock = bind_udp(server_addr).unwrap();
+            session
+                .sealer
+                .seal(&target, b"queued", &mut send_buf)
+                .unwrap();
+            session.pending.push_back(Bytes::from(send_buf));
+            std::future::poll_fn(|cx| session.poll_flush(cx))
+                .await
+                .unwrap();
+
+            let (n, _) =
+                awak::time::timeout(Duration::from_secs(1), server_sock.recv_from(&mut buf))
+                    .await
+                    .unwrap()
+                    .unwrap();
+            let (_, _, plain) = server_codec.open(&mut buf[..n], Instant::now()).unwrap();
+            assert_eq!(plain, b"queued");
         });
     }
 }
