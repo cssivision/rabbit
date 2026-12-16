@@ -11,9 +11,11 @@ use std::time::{Duration, Instant};
 use async_task::Task;
 use awak::net::UdpSocket;
 use awak::time::{Interval, interval_at};
-use bytes::{BufMut, Bytes};
+use bytes::Bytes;
 
-use super::{AtomicInstant, MAX_PAYLOAD, MAX_PENDING_PACKETS, RECV_SIZE, Sealer, client_session};
+use super::{
+    AtomicInstant, MAX_PAYLOAD, MAX_PENDING_PACKETS, RECV_SIZE, Sealer, client_session, socks5,
+};
 use crate::addr::Address;
 use crate::cipher::Key;
 use crate::net::{bind_udp, connect_udp};
@@ -86,7 +88,7 @@ impl Session {
                     };
 
                     last_active.update(Instant::now());
-                    encode_datagram(&mut send_buf, &source, plain);
+                    socks5::encode(&source, plain, &mut send_buf);
                     if let Err(e) = downstream.send_to(&send_buf, peer).await {
                         log::debug!("UDP client reply to {peer}: {e}");
                     }
@@ -103,7 +105,7 @@ impl Session {
         })
     }
 
-    fn poll_flush(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+    fn poll_flush(&mut self, cx: &mut Context) -> Poll<io::Result<()>> {
         while let Some(wire) = self.pending.front() {
             match ready!(self.upstream.poll_send(cx, wire)) {
                 Ok(_) => {
@@ -123,7 +125,7 @@ impl Session {
 
     fn poll_send(
         &mut self,
-        cx: &mut Context<'_>,
+        cx: &mut Context,
         target: &Address,
         payload: &[u8],
         send_buf: &mut Vec<u8>,
@@ -188,7 +190,7 @@ impl Relay {
         }
     }
 
-    fn poll_recv(&mut self, cx: &mut Context<'_>) -> io::Result<bool> {
+    fn poll_recv(&mut self, cx: &mut Context) -> io::Result<bool> {
         let mut budget = MAX_BATCH_PACKETS;
         while budget > 0 {
             match self.socket.poll_recv_from(cx, &mut self.recv_buf)? {
@@ -204,12 +206,8 @@ impl Relay {
         Ok(budget == 0)
     }
 
-    fn poll_send_to(
-        &mut self,
-        cx: &mut Context<'_>,
-        (n, peer): (usize, SocketAddr),
-    ) -> io::Result<()> {
-        let (target, payload) = decode_datagram(&self.recv_buf[..n])?;
+    fn poll_send_to(&mut self, cx: &mut Context, (n, peer): (usize, SocketAddr)) -> io::Result<()> {
+        let (target, payload) = socks5::decode(&self.recv_buf[..n])?;
         let now = Instant::now();
 
         let session = match self.sessions.entry(peer) {
@@ -237,7 +235,7 @@ impl Relay {
         }
     }
 
-    fn poll_stalled(&mut self, cx: &mut Context<'_>) {
+    fn poll_stalled(&mut self, cx: &mut Context) {
         if self.stalled.is_empty() {
             return;
         }
@@ -268,7 +266,7 @@ impl Relay {
 impl Future for Relay {
     type Output = io::Result<()>;
 
-    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+    fn poll(self: Pin<&mut Self>, cx: &mut Context) -> Poll<Self::Output> {
         let this = self.get_mut();
 
         this.poll_stalled(cx);
@@ -284,82 +282,12 @@ impl Future for Relay {
     }
 }
 
-fn encode_datagram(dst: &mut Vec<u8>, source: &Address, payload: &[u8]) {
-    dst.clear();
-    dst.reserve(3 + source.encoded_len() + payload.len());
-    dst.put_bytes(0, 3);
-    source.encode(dst);
-    dst.put_slice(payload);
-}
-
-fn decode_datagram(packet: &[u8]) -> io::Result<(Address, &[u8])> {
-    match packet {
-        [0, 0, 0, rest @ ..] => {
-            let (consumed, target) = Address::decode(rest)?;
-            Ok((target, &rest[consumed..]))
-        }
-        [0, 0, _, ..] => Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "SOCKS5 UDP fragmentation is not supported",
-        )),
-        [_, _, _, ..] => Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "non-zero SOCKS5 UDP reserved bytes",
-        )),
-        _ => Err(io::Error::new(
-            io::ErrorKind::UnexpectedEof,
-            "SOCKS5 UDP packet too short",
-        )),
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use std::net::{Ipv4Addr, Ipv6Addr};
+    use std::net::Ipv4Addr;
 
     use super::*;
     use crate::cipher::Method;
-
-    #[test]
-    fn socks5_udp_frame_round_trip_and_fragment_rejection() {
-        let mut buf = Vec::new();
-        let cases = [
-            Address::Socket((Ipv4Addr::new(1, 1, 1, 1), 53).into()),
-            Address::Socket((Ipv6Addr::LOCALHOST, 8080).into()),
-            Address::Domain("dns.google".to_owned(), 853),
-        ];
-        for addr in cases {
-            encode_datagram(&mut buf, &addr, b"hello-socks5-udp");
-            let (decoded, payload) = decode_datagram(&buf).unwrap();
-            assert_eq!(decoded, addr);
-            assert_eq!(payload, b"hello-socks5-udp");
-        }
-
-        // Truncated packets.
-        assert!(decode_datagram(&[0, 0]).is_err());
-        assert!(decode_datagram(&[0, 0, 0]).is_err());
-
-        // Non-zero RSV bytes must be rejected.
-        encode_datagram(
-            &mut buf,
-            &Address::from_host_port("127.0.0.1", 53).unwrap(),
-            b"x",
-        );
-        buf[1] = 1;
-        assert!(decode_datagram(&buf).is_err());
-
-        // Fragmented SOCKS5 UDP packets (FRAG != 0) must be dropped per RFC 1928.
-        encode_datagram(
-            &mut buf,
-            &Address::from_host_port("127.0.0.1", 53).unwrap(),
-            b"x",
-        );
-        buf[2] = 1;
-        assert_eq!(
-            decode_datagram(&buf).unwrap_err().kind(),
-            io::ErrorKind::Unsupported
-        );
-    }
 
     #[test]
     fn session_table_evicts_only_idle_peers() {
@@ -441,10 +369,10 @@ mod tests {
             let relay_task = awak::spawn(relay);
 
             let mut frame = Vec::new();
-            encode_datagram(
-                &mut frame,
+            socks5::encode(
                 &target,
                 &(MAX_PENDING_PACKETS as u16).to_be_bytes(),
+                &mut frame,
             );
             peer_sock.send_to(&frame, local_addr).await.unwrap();
 

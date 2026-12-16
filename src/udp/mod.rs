@@ -124,3 +124,82 @@ impl Codec {
         }
     }
 }
+
+mod socks5 {
+    use std::io;
+
+    use bytes::BufMut;
+
+    use crate::addr::Address;
+
+    pub(super) fn encode(addr: &Address, payload: &[u8], dst: &mut Vec<u8>) {
+        dst.clear();
+        dst.reserve(3 + addr.encoded_len() + payload.len());
+        dst.put_bytes(0, 3);
+        addr.encode(dst);
+        dst.put_slice(payload);
+    }
+
+    pub(super) fn decode(packet: &[u8]) -> io::Result<(Address, &[u8])> {
+        match packet {
+            [0, 0, 0, rest @ ..] => {
+                let (consumed, target) = Address::decode(rest)?;
+                Ok((target, &rest[consumed..]))
+            }
+            [0, 0, _, ..] => Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "SOCKS5 UDP fragmentation is not supported",
+            )),
+            [_, _, _, ..] => Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "non-zero SOCKS5 UDP reserved bytes",
+            )),
+            _ => Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "SOCKS5 UDP packet too short",
+            )),
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use std::net::{Ipv4Addr, Ipv6Addr};
+
+        use super::*;
+
+        #[test]
+        fn frame_round_trip_and_fragment_rejection() {
+            let mut buf = Vec::new();
+            let cases = [
+                Address::Socket((Ipv4Addr::new(1, 1, 1, 1), 53).into()),
+                Address::Socket((Ipv6Addr::LOCALHOST, 8080).into()),
+                Address::Domain("dns.google".to_owned(), 853),
+            ];
+            for addr in cases {
+                encode(&addr, b"hello-socks5-udp", &mut buf);
+                let (decoded, payload) = decode(&buf).unwrap();
+                assert_eq!(decoded, addr);
+                assert_eq!(payload, b"hello-socks5-udp");
+            }
+
+            assert!(decode(&[0, 0]).is_err());
+            assert!(decode(&[0, 0, 0]).is_err());
+
+            encode(
+                &Address::from_host_port("127.0.0.1", 53).unwrap(),
+                b"x",
+                &mut buf,
+            );
+            buf[1] = 1;
+            assert!(decode(&buf).is_err());
+
+            encode(
+                &Address::from_host_port("127.0.0.1", 53).unwrap(),
+                b"x",
+                &mut buf,
+            );
+            buf[2] = 1;
+            assert_eq!(decode(&buf).unwrap_err().kind(), io::ErrorKind::Unsupported);
+        }
+    }
+}

@@ -2,7 +2,7 @@ use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::io;
-use std::net::{IpAddr, Ipv6Addr, SocketAddr};
+use std::net::{Ipv6Addr, SocketAddr};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, ready};
@@ -120,7 +120,7 @@ impl Session {
         })
     }
 
-    fn poll_flush(&mut self, cx: &mut Context<'_>) -> Poll<()> {
+    fn poll_flush(&mut self, cx: &mut Context) -> Poll<()> {
         let Self {
             upstream,
             pending,
@@ -128,59 +128,46 @@ impl Session {
             ..
         } = self;
 
-        while let Some((payload, target)) = pending.front() {
-            match target {
-                Address::Socket(addr) => {
-                    let dst = dual_stack_addr(*addr);
-                    if let Err(e) = ready!(upstream.poll_send_to(cx, payload, dst)) {
-                        log::debug!("UDP upstream send to {dst}: {e}");
-                    }
-                    pending.pop_front();
-                }
-                Address::Domain(host, _) => {
+        while let Some((payload, target)) = pending.front_mut() {
+            let addr = match target {
+                Address::Socket(addr) => *addr,
+                Address::Domain(..) => {
                     let fut = resolving.get_or_insert_with(|| resolve_addr(target.clone()));
                     match ready!(fut.as_mut().poll(cx)) {
-                        Ok(resolved_addr) => {
+                        Ok(addr) => {
                             *resolving = None;
-                            let ip = resolved_addr.ip();
-                            let resolved = host.clone();
-                            for (_, addr) in pending.iter_mut() {
-                                if let Address::Domain(h, port) = addr
-                                    && *h == resolved
-                                {
-                                    *addr = Address::Socket(SocketAddr::new(ip, *port));
-                                }
-                            }
+                            *target = Address::Socket(addr);
+                            addr
                         }
                         Err(e) => {
                             *resolving = None;
-                            let failed = host.clone();
-                            log::debug!("UDP resolve {failed} failed: {e}");
-                            pending.retain(
-                                |(_, addr)| !matches!(addr, Address::Domain(h, _) if *h == failed),
-                            );
+                            if let Some((_, Address::Domain(failed, _))) = pending.pop_front() {
+                                log::debug!("UDP resolve {failed} failed: {e}");
+                                pending.retain(
+                                    |(_, a)| !matches!(a, Address::Domain(h, _) if *h == failed),
+                                );
+                            }
+                            continue;
                         }
                     }
                 }
+            };
+
+            let dst = dual_stack_addr(addr);
+            if let Err(e) = ready!(upstream.poll_send_to(cx, payload, dst)) {
+                log::debug!("UDP upstream send to {dst}: {e}");
             }
+            pending.pop_front();
         }
         Poll::Ready(())
     }
 
     fn poll_send_to(
         &mut self,
-        cx: &mut Context<'_>,
+        cx: &mut Context,
         payload: &[u8],
         target: Address,
     ) -> Poll<io::Result<()>> {
-        let target = match target {
-            Address::Domain(host, port) => match host.parse::<IpAddr>() {
-                Ok(ip) => Address::Socket(SocketAddr::new(ip, port)),
-                Err(_) => Address::Domain(host, port),
-            },
-            socket => socket,
-        };
-
         if self.poll_flush(cx).is_pending() {
             if self.pending.len() >= MAX_PENDING_PACKETS {
                 log::debug!("UDP server send queue full, dropping packet to {target}");
@@ -191,36 +178,23 @@ impl Session {
             return Poll::Pending;
         }
 
-        let addr = match target {
-            Address::Socket(addr) => addr,
-            domain @ Address::Domain(..) => {
-                let mut fut = resolve_addr(domain.clone());
-                match fut.as_mut().poll(cx) {
-                    Poll::Ready(Ok(addr)) => addr,
-                    Poll::Ready(Err(e)) => {
-                        log::debug!("UDP resolve {domain} failed: {e}");
-                        return Poll::Ready(Ok(()));
-                    }
-                    Poll::Pending => {
-                        self.resolving = Some(fut);
-                        self.pending
-                            .push_back((Bytes::copy_from_slice(payload), domain));
-                        return Poll::Pending;
-                    }
+        if let Address::Socket(addr) = target {
+            match self
+                .upstream
+                .poll_send_to(cx, payload, dual_stack_addr(addr))?
+            {
+                Poll::Ready(_) => return Poll::Ready(Ok(())),
+                Poll::Pending => {
+                    self.pending
+                        .push_back((Bytes::copy_from_slice(payload), target));
+                    return Poll::Pending;
                 }
             }
-        };
-
-        let dst = dual_stack_addr(addr);
-        match self.upstream.poll_send_to(cx, payload, dst) {
-            Poll::Ready(Ok(_)) => Poll::Ready(Ok(())),
-            Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
-            Poll::Pending => {
-                self.pending
-                    .push_back((Bytes::copy_from_slice(payload), Address::Socket(addr)));
-                Poll::Pending
-            }
         }
+
+        self.pending
+            .push_back((Bytes::copy_from_slice(payload), target));
+        self.poll_flush(cx).map(Ok)
     }
 
     fn active(&self, now: Instant, idle: Duration) -> bool {
@@ -250,7 +224,7 @@ impl Relay {
         })
     }
 
-    fn poll_recv(&mut self, cx: &mut Context<'_>) -> io::Result<bool> {
+    fn poll_recv(&mut self, cx: &mut Context) -> io::Result<bool> {
         let mut budget = MAX_BATCH_PACKETS;
         while budget > 0 {
             match self.socket.poll_recv_from(cx, &mut self.recv_buf)? {
@@ -266,11 +240,7 @@ impl Relay {
         Ok(budget == 0)
     }
 
-    fn poll_send_to(
-        &mut self,
-        cx: &mut Context<'_>,
-        (n, peer): (usize, SocketAddr),
-    ) -> io::Result<()> {
+    fn poll_send_to(&mut self, cx: &mut Context, (n, peer): (usize, SocketAddr)) -> io::Result<()> {
         let now = Instant::now();
         let (target, session_id, payload) = self.codec.open(&mut self.recv_buf[..n], now)?;
 
@@ -302,7 +272,7 @@ impl Relay {
         }
     }
 
-    fn poll_stalled(&mut self, cx: &mut Context<'_>) {
+    fn poll_stalled(&mut self, cx: &mut Context) {
         if self.stalled.is_empty() {
             return;
         }
@@ -325,7 +295,7 @@ impl Relay {
 impl Future for Relay {
     type Output = io::Result<()>;
 
-    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+    fn poll(self: Pin<&mut Self>, cx: &mut Context) -> Poll<Self::Output> {
         let this = self.get_mut();
 
         this.poll_stalled(cx);
@@ -642,7 +612,7 @@ mod tests {
     impl Future for ManualResolve {
         type Output = io::Result<SocketAddr>;
 
-        fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        fn poll(self: Pin<&mut Self>, cx: &mut Context) -> Poll<Self::Output> {
             let mut state = self.0.lock().unwrap();
             if let Some(res) = state.result.take() {
                 Poll::Ready(res)
@@ -667,7 +637,7 @@ mod tests {
             let mut relay = Relay::new(server_sock, key.clone()).unwrap();
 
             let gate = ManualResolve::default();
-            let domain = Address::Domain("slow.test".to_owned(), target_addr.port());
+            let domain = Address::Domain("127.0.0.1".to_owned(), target_addr.port());
             let session_key = SessionKey::Legacy(client_addr);
             let mut session = Session::connect(
                 relay.codec.sealer(0).unwrap(),
