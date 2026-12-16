@@ -417,6 +417,8 @@ mod tests {
             })
             .await
             .unwrap();
+            // Let the closed-port ICMP error be delivered before rebinding the server port.
+            awak::time::delay_for(Duration::from_millis(20)).await;
             let server_sock = bind_udp(server_addr).unwrap();
             std::future::poll_fn(|cx| {
                 session.poll_send(cx, &target, b"direct", &mut send_buf, Instant::now())
@@ -440,6 +442,8 @@ mod tests {
             })
             .await
             .unwrap();
+            // Same as above: ensure the queued flush path observes ECONNREFUSED.
+            awak::time::delay_for(Duration::from_millis(20)).await;
             let server_sock = bind_udp(server_addr).unwrap();
             session
                 .sealer

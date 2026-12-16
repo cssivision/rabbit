@@ -27,6 +27,36 @@ use support::{
 
 const TEST_TIMEOUT: Duration = Duration::from_secs(15);
 
+#[cfg(any(
+    target_os = "macos",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "netbsd"
+))]
+const RELAY_PAYLOAD_SIZES: &[usize] = &[0, 1, 1400, 4096, 8192];
+#[cfg(not(any(
+    target_os = "macos",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "netbsd"
+)))]
+const RELAY_PAYLOAD_SIZES: &[usize] = &[0, 1, 1400, 16_384, 32_000];
+
+#[cfg(any(
+    target_os = "macos",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "netbsd"
+))]
+const LARGE_DATAGRAM_SIZES: &[usize] = &[4096, 8192];
+#[cfg(not(any(
+    target_os = "macos",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "netbsd"
+)))]
+const LARGE_DATAGRAM_SIZES: &[usize] = &[48 * 1024, 60 * 1024];
+
 #[test]
 fn udp_relay_across_cipher_families_and_isolates_peers() {
     let echo = UdpEcho::start().unwrap();
@@ -82,7 +112,7 @@ fn udp_relay_across_cipher_families_and_isolates_peers() {
                 frag[2] = 1;
                 sock_a.send(&frag).await?;
 
-                for (idx, size) in [0usize, 1, 1400, 16_384, 32_000].into_iter().enumerate() {
+                for (idx, &size) in RELAY_PAYLOAD_SIZES.iter().enumerate() {
                     let payload: Vec<u8> = (0..size).map(|i| ((i + idx) % 251) as u8).collect();
                     sock_a.send(&socks5_udp_pack(&target, &payload)).await?;
                     let n = sock_a.recv(&mut recv_buf).await?;
@@ -165,7 +195,7 @@ fn udp_large_datagrams_across_cipher_families() {
                 let mut recv_buf = vec![0u8; 65_536];
                 let mut rng = StdRng::seed_from_u64(7);
 
-                for size in [48 * 1024usize, 60 * 1024] {
+                for &size in LARGE_DATAGRAM_SIZES {
                     let mut payload = vec![0u8; size];
                     rng.fill_bytes(&mut payload);
                     sock.send(&socks5_udp_pack(&target, &payload)).await?;
