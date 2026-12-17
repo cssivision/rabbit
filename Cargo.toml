@@ -21,7 +21,7 @@ async-task = "4.7"
 hyper = { version = "1", features = ["client", "server", "http1"] }
 http-body-util = "0.1"
 hyper-rt = "0.1"
-dns-resolver = { version = "0.2", default-features = false, features = ["awak-runtime"] }
+dns-resolver = "0.3.1"
 aes = "0.9"
 camellia = "0.2"
 socket2 = { version = "0.6", features = ["all"] }
