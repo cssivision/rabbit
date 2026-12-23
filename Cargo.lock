@@ -102,9 +102,9 @@ checksum = "1505bd5d3d116872e7271a6d4e16d81d0c8570876c8de68093a09ac269d8aac0"
 
 [[package]]
 name = "awak"
-version = "0.2.47"
+version = "0.2.48"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "92820af3bf76a02ba41163420af3d25b6290fc6026b1d9bd5079ab3cb91f2d8f"
+checksum = "f52f7caa3b0448db3a3a5392c02505eb8ce3674206b9913de3ff8a6e0e69fc50"
 dependencies = [
  "async-task",
  "cfg-if",

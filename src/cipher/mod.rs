@@ -267,13 +267,13 @@ pub(super) fn hkdf_sha1(secret: &[u8], salt: &[u8], info: &[u8], out: &mut [u8])
 fn derive_evp_key(password: &[u8], key_len: usize) -> Vec<u8> {
     let rounds = key_len.div_ceil(MD5_LEN);
     let mut key = Vec::with_capacity(rounds * MD5_LEN);
-    key.extend_from_slice(&compute(password).0);
+    key.extend_from_slice(compute(password).as_slice());
     for round in 1..rounds {
         let prev = &key[(round - 1) * MD5_LEN..round * MD5_LEN];
         let mut material = Vec::with_capacity(MD5_LEN + password.len());
         material.extend_from_slice(prev);
         material.extend_from_slice(password);
-        key.extend_from_slice(&compute(material).0);
+        key.extend_from_slice(compute(material).as_slice());
     }
     key.truncate(key_len);
     key
