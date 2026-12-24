@@ -6,6 +6,8 @@ mod support;
 use std::io;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::pin::pin;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use awak::net::TcpStream;
@@ -358,6 +360,123 @@ fn invalid_aead2022_psk_fails_synchronously_in_new() {
         mode: Mode::TcpOnly,
     };
     assert!(Server::new(&bad_server).is_err());
+}
+
+#[test]
+fn aead2022_tcp_wire_replay_is_rejected_by_server() {
+    awak::block_on(timeout(SMOKE_TIMEOUT, async {
+        let method = Method::Blake3Aes128Gcm;
+        let password = password_for(method).to_owned();
+
+        let (origin_listener, origin_addr) = bind_tcp_listener()?;
+        let origin_hits = Arc::new(AtomicUsize::new(0));
+        let origin_hits_bg = Arc::clone(&origin_hits);
+        let _origin_task = awak::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = origin_listener.accept().await else {
+                    break;
+                };
+                origin_hits_bg.fetch_add(1, Ordering::SeqCst);
+                awak::spawn(async move {
+                    let mut buf = [0u8; 64];
+                    let n = s.read(&mut buf).await.unwrap_or(0);
+                    let _ = s.write_all(&buf[..n]).await;
+                })
+                .detach();
+            }
+        });
+
+        let server_port = reserve_tcp()?;
+        let server_addr = server_port.local_addr()?;
+        let (tap_listener, tap_addr) = bind_tcp_listener()?;
+        let client_port = reserve_tcp()?;
+        let client_addr = client_port.local_addr()?;
+
+        let server = Server::new(&config::Server {
+            local_addr: server_addr,
+            password: password.clone(),
+            method,
+            mode: Mode::TcpOnly,
+        })?;
+        let client = Client::new(&config::Client {
+            local_addr: client_addr,
+            server_addr: SocketAddr::V4(tap_addr),
+            password,
+            method,
+            mode: Mode::TcpOnly,
+            udp_associate_addr: None,
+        })?;
+
+        let srv_fut = pin!(async {
+            drop(server_port);
+            server.serve().await
+        });
+        let cli_fut = pin!(async {
+            drop(client_port);
+            client.serve().await
+        });
+        let services = select(srv_fut, cli_fut);
+
+        let check_fut = async {
+            awak::time::delay_for(Duration::from_millis(15)).await;
+
+            // Tap one authentic client -> server TCP stream while forwarding both directions.
+            let captured_task = awak::spawn(async move {
+                let (c, _) = tap_listener.accept().await?;
+                let s = TcpStream::connect(server_addr).await?;
+                let (mut cr, mut cw) = c.split();
+                let (mut sr, mut sw) = s.split();
+                let mut captured = Vec::new();
+                let c2s = async {
+                    let mut buf = [0u8; 4096];
+                    loop {
+                        let n = cr.read(&mut buf).await?;
+                        if n == 0 {
+                            let _ = sw.close().await;
+                            break;
+                        }
+                        captured.extend_from_slice(&buf[..n]);
+                        sw.write_all(&buf[..n]).await?;
+                    }
+                    Ok::<_, io::Error>(captured)
+                };
+                let s2c = futures_util::io::copy(&mut sr, &mut cw);
+                let (recorded, _) = try_join(c2s, s2c).await?;
+                Ok::<_, io::Error>(recorded)
+            });
+
+            let mut socks = TcpStream::connect(client_addr).await?;
+            socks5_connect(&mut socks, origin_addr).await?;
+            socks.write_all(b"once-only").await?;
+            let mut reply = [0u8; 9];
+            socks.read_exact(&mut reply).await?;
+            assert_eq!(&reply, b"once-only");
+            drop(socks);
+
+            let recorded_wire = captured_task.await?;
+            assert!(!recorded_wire.is_empty());
+            assert_eq!(origin_hits.load(Ordering::SeqCst), 1);
+
+            // Replay the exact captured encrypted stream to the server: must get EOF with 0 reply bytes
+            // and must NEVER dial `origin_listener` a second time.
+            let mut attacker = TcpStream::connect(server_addr).await?;
+            attacker.write_all(&recorded_wire).await?;
+            attacker.flush().await?;
+            let mut attacker_resp = Vec::new();
+            let _ = attacker.read_to_end(&mut attacker_resp).await;
+            assert!(attacker_resp.is_empty());
+            assert_eq!(origin_hits.load(Ordering::SeqCst), 1);
+
+            Ok::<_, io::Error>(())
+        };
+
+        match select(services, pin!(check_fut)).await {
+            Either::Right((res, _)) => res,
+            Either::Left(_) => Err(io::Error::other("service exited early")),
+        }
+    }))
+    .unwrap()
+    .unwrap();
 }
 
 fn check_bulk(method: Method, transfer: Transfer) {

@@ -1,7 +1,9 @@
+use std::collections::HashSet;
 use std::io;
 use std::pin::Pin;
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, ready};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use bytes::{BufMut, BytesMut};
 use futures_util::{AsyncRead, AsyncWrite};
@@ -9,7 +11,62 @@ use futures_util::{AsyncRead, AsyncWrite};
 use crate::cipher::{Decryptor, Encryptor, Key};
 
 const MAX_MESSAGE_AGE_SECS: u64 = 30;
+const SALT_ROTATE_INTERVAL: Duration = Duration::from_secs(2 * MAX_MESSAGE_AGE_SECS);
 const INITIAL_BUF_CAP: usize = 4096;
+
+/// Rotating two-bucket salt replay filter covering the full `±30s` AEAD-2022 timestamp window.
+///
+/// Each bucket spans 60s (`2 * MAX_MESSAGE_AGE_SECS`), ensuring every authenticated request
+/// salt remains recorded for `[60s, 120s)` — strictly outliving its timestamp validity.
+pub(super) struct SaltFilter {
+    inner: Mutex<SaltBuckets>,
+}
+
+struct SaltBuckets {
+    current: HashSet<[u8; 32]>,
+    previous: HashSet<[u8; 32]>,
+    last_rotate: Instant,
+}
+
+impl SaltFilter {
+    pub(super) fn new(now: Instant) -> Self {
+        Self {
+            inner: Mutex::new(SaltBuckets {
+                current: HashSet::new(),
+                previous: HashSet::new(),
+                last_rotate: now,
+            }),
+        }
+    }
+
+    pub(super) fn check_and_insert(&self, salt: &[u8], now: Instant) -> io::Result<()> {
+        let mut key = [0u8; 32];
+        let copy_len = salt.len().min(key.len());
+        key[..copy_len].copy_from_slice(&salt[..copy_len]);
+
+        let mut guard = self.inner.lock().unwrap();
+        let buckets = &mut *guard;
+        let elapsed = now.saturating_duration_since(buckets.last_rotate);
+        if elapsed >= SALT_ROTATE_INTERVAL * 2 {
+            buckets.current.clear();
+            buckets.previous.clear();
+            buckets.last_rotate = now;
+        } else if elapsed >= SALT_ROTATE_INTERVAL {
+            buckets.previous.clear();
+            std::mem::swap(&mut buckets.current, &mut buckets.previous);
+            buckets.last_rotate += SALT_ROTATE_INTERVAL;
+        }
+
+        if buckets.current.contains(&key) || buckets.previous.contains(&key) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "replayed AEAD-2022 TCP request salt",
+            ));
+        }
+        buckets.current.insert(key);
+        Ok(())
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum StreamType {
@@ -117,7 +174,7 @@ impl StreamType {
 }
 
 /// Lock-free async stream wrapper providing transparent stream encryption and decryption.
-pub(super) struct CryptoStream<S> {
+pub(crate) struct CryptoStream<S> {
     stream: S,
     reader: Reader,
     writer: Writer,
@@ -125,20 +182,41 @@ pub(super) struct CryptoStream<S> {
 
 impl<S> CryptoStream<S> {
     pub(super) fn client(key: Key, stream: S) -> Self {
-        Self::new(key, stream, StreamType::Response, StreamType::Request)
+        Self::new(key, stream, StreamType::Response, StreamType::Request, None)
     }
 
+    #[cfg(test)]
     pub(super) fn server(key: Key, stream: S) -> Self {
-        Self::new(key, stream, StreamType::Request, StreamType::Response)
+        Self::server_with_filter(key, stream, None)
+    }
+
+    pub(super) fn server_with_filter(
+        key: Key,
+        stream: S,
+        salt_filter: Option<Arc<SaltFilter>>,
+    ) -> Self {
+        Self::new(
+            key,
+            stream,
+            StreamType::Request,
+            StreamType::Response,
+            salt_filter,
+        )
     }
 
     pub(super) fn current_data_chunk_remaining(&self) -> (u64, usize) {
         self.reader.current_data_chunk_remaining()
     }
 
-    fn new(key: Key, stream: S, read_type: StreamType, write_type: StreamType) -> Self {
+    fn new(
+        key: Key,
+        stream: S,
+        read_type: StreamType,
+        write_type: StreamType,
+        salt_filter: Option<Arc<SaltFilter>>,
+    ) -> Self {
         let writer = Writer::new(&key, write_type);
-        let reader = Reader::new(key, read_type);
+        let reader = Reader::new(key, read_type, salt_filter);
         Self {
             stream,
             reader,
@@ -200,6 +278,7 @@ struct Reader {
     seed_filled: usize,
     dec: Option<Decryptor>,
     decoder: Decoder,
+    salt_filter: Option<Arc<SaltFilter>>,
 }
 
 enum Decoder {
@@ -208,7 +287,7 @@ enum Decoder {
 }
 
 impl Reader {
-    fn new(key: Key, read_type: StreamType) -> Self {
+    fn new(key: Key, read_type: StreamType, salt_filter: Option<Arc<SaltFilter>>) -> Self {
         let method = key.method();
         let seed_len = method.seed_len();
         let decoder = if method.is_aead() {
@@ -228,6 +307,7 @@ impl Reader {
             seed_filled: 0,
             dec: None,
             decoder,
+            salt_filter,
         }
     }
 
@@ -306,7 +386,14 @@ impl Reader {
             }
             Decoder::Aead(aead) => {
                 if !aead.has_buffered()
-                    && ready!(aead.poll_next_record(cx, stream, dec, local_seed))? == 0
+                    && ready!(aead.poll_next_record(
+                        cx,
+                        stream,
+                        dec,
+                        local_seed,
+                        &self.peer_seed,
+                        self.salt_filter.as_deref(),
+                    ))? == 0
                 {
                     return Poll::Ready(Ok(0));
                 }
@@ -412,6 +499,8 @@ impl AeadDecoder {
         stream: &mut S,
         dec: &mut Decryptor,
         local_seed: &[u8],
+        peer_seed: &[u8],
+        salt_filter: Option<&SaltFilter>,
     ) -> Poll<io::Result<usize>>
     where
         S: AsyncRead + Unpin + ?Sized,
@@ -435,6 +524,11 @@ impl AeadDecoder {
                         self.max_payload,
                         local_seed,
                     )?;
+                    if stream_type == StreamType::Request
+                        && let Some(filter) = salt_filter
+                    {
+                        filter.check_and_insert(peer_seed, Instant::now())?;
+                    }
                     self.state = FrameState::Payload(size);
                 }
                 FrameState::Length => {
@@ -1116,5 +1210,79 @@ mod tests {
             client.read_to_end(&mut resp).await.unwrap();
             assert_eq!(resp, b"pong");
         });
+    }
+
+    #[test]
+    fn aead2022_salt_filter_rejects_replays_and_ignores_unauthenticated_garbage() {
+        let cases = [
+            (Method::Blake3Aes128Gcm, "cCOgj5XnbkAoGKhaT/qBqA=="),
+            (
+                Method::Blake3ChaCha20Poly1305,
+                "kN7w/y5xR2mP8qL4vT9zB1cF6hJ3sW0dY7gU2eA5nM8=",
+            ),
+        ];
+
+        awak::block_on(async {
+            for (method, psk) in cases {
+                let key = Key::new(method, psk).unwrap();
+                let filter = Arc::new(SaltFilter::new(Instant::now()));
+
+                let mut client_wire = Vec::new();
+                {
+                    let mut client = CryptoStream::client(key.clone(), &mut client_wire);
+                    client.write_all(b"hello-2022").await.unwrap();
+                    client.flush().await.unwrap();
+                }
+
+                // 1) Tampered header tag must fail AEAD auth without poisoning the salt filter.
+                let mut corrupted = client_wire.clone();
+                let seed_len = method.seed_len();
+                corrupted[seed_len] ^= 0xff;
+                let mut bad_server = CryptoStream::server_with_filter(
+                    key.clone(),
+                    Cursor::new(corrupted),
+                    Some(Arc::clone(&filter)),
+                );
+                assert!(bad_server.read(&mut [0u8; 16]).await.is_err());
+
+                // 2) First authentic delivery succeeds and records the request salt.
+                let mut ok_server = CryptoStream::server_with_filter(
+                    key.clone(),
+                    Cursor::new(client_wire.clone()),
+                    Some(Arc::clone(&filter)),
+                );
+                let mut plain = Vec::new();
+                ok_server.read_to_end(&mut plain).await.unwrap();
+                assert_eq!(plain, b"hello-2022");
+
+                // 3) Replaying the exact same authentic stream is rejected immediately.
+                let mut replay_server =
+                    CryptoStream::server_with_filter(key, Cursor::new(client_wire), Some(filter));
+                let err = replay_server.read(&mut [0u8; 16]).await.unwrap_err();
+                assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+            }
+        });
+    }
+
+    #[test]
+    fn salt_filter_retains_across_single_rotation_and_evicts_after_two_rotations() {
+        let t0 = Instant::now();
+        let filter = SaltFilter::new(t0);
+        let salt = [0x42u8; 32];
+
+        filter.check_and_insert(&salt, t0).unwrap();
+        assert!(
+            filter
+                .check_and_insert(&salt, t0 + Duration::from_secs(1))
+                .is_err()
+        );
+
+        // After 1 rotation (60s), `salt` moves to `previous` and is STILL rejected.
+        let t1 = t0 + SALT_ROTATE_INTERVAL + Duration::from_secs(5);
+        assert!(filter.check_and_insert(&salt, t1).is_err());
+
+        // After 2 rotations (120s+), `previous` is cleared (timestamp check already rejects >30s).
+        let t2 = t0 + SALT_ROTATE_INTERVAL * 2 + Duration::from_secs(5);
+        filter.check_and_insert(&salt, t2).unwrap();
     }
 }

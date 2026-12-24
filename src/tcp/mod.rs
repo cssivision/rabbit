@@ -4,58 +4,37 @@ mod server;
 mod socks5;
 mod stream;
 
-use std::future::Future;
 use std::io;
-use std::net::SocketAddr;
-use std::pin::pin;
-use std::task::{Context, Poll, ready};
 use std::time::Duration;
 
-use awak::net::{TcpListener, TcpStream};
 use awak::time::timeout;
 use awak::util::{IdleTimeout, copy_bidirectional_with_sizes};
 use bytes::{BufMut, BytesMut};
 use futures_util::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 pub(crate) use server::serve;
-use stream::CryptoStream;
+pub(crate) use stream::CryptoStream;
+use stream::SaltFilter;
 
 use crate::addr::Address;
 use crate::{CHECK_INTERVAL, IDLE_TIMEOUT};
 
 /// Buffer size for bidirectional stream relay (64 KiB).
-const COPY_BUFFER_SIZE: usize = 64 * 1024;
-const MAX_BATCH_ACCEPTS: usize = 64;
+pub(crate) const COPY_BUFFER_SIZE: usize = 64 * 1024;
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(1);
 const INITIAL_PADDING_LEN: usize = 16;
 const MAX_AEAD2022_PADDING: usize = 900;
 
-fn poll_accept(
-    listener: &TcpListener,
-    cx: &mut Context<'_>,
-) -> Poll<io::Result<(TcpStream, SocketAddr)>> {
-    loop {
-        match ready!(pin!(listener.accept()).poll(cx)) {
-            Ok((socket, peer)) => {
-                let _ = socket.set_nodelay(true);
-                return Poll::Ready(Ok((socket, peer)));
-            }
-            Err(e)
-                if matches!(
-                    e.kind(),
-                    io::ErrorKind::ConnectionReset
-                        | io::ErrorKind::ConnectionAborted
-                        | io::ErrorKind::Interrupted
-                ) =>
-            {
-                log::debug!("accept tcp transient error: {e}");
-            }
-            Err(e) => return Poll::Ready(Err(e)),
-        }
-    }
+fn is_transient_accept_error(e: &io::Error) -> bool {
+    matches!(
+        e.kind(),
+        io::ErrorKind::ConnectionReset
+            | io::ErrorKind::ConnectionAborted
+            | io::ErrorKind::Interrupted
+    )
 }
 
-async fn tunnel<A, B>(a: &mut A, b: &mut B, buf_size: usize) -> io::Result<(u64, u64)>
+pub(crate) async fn tunnel<A, B>(a: &mut A, b: &mut B, buf_size: usize) -> io::Result<(u64, u64)>
 where
     A: AsyncRead + AsyncWrite + Unpin + ?Sized,
     B: AsyncRead + AsyncWrite + Unpin + ?Sized,
