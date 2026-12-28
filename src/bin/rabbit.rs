@@ -1,6 +1,6 @@
-use std::future::pending;
 use std::io;
 
+use awak::signal::unix::{SignalKind, Signals};
 use rabbit::args::parse_args;
 use rabbit::{client::Client, server::Server};
 
@@ -29,6 +29,8 @@ fn main() -> io::Result<()> {
             .map(Server::new)
             .collect::<io::Result<_>>()?;
 
+        let mut signals = Signals::new([SignalKind::interrupt(), SignalKind::terminate()])?;
+
         for client in clients {
             awak::spawn(async move {
                 if let Err(err) = client.serve().await {
@@ -47,7 +49,9 @@ fn main() -> io::Result<()> {
             .detach();
         }
 
-        let () = pending().await;
+        if let Some(kind) = signals.recv().await {
+            log::info!("received {kind:?}, shutting down");
+        }
         Ok(())
     })
 }

@@ -85,8 +85,7 @@ impl Connector {
         connect_bound_tcp(socket, target).await
     }
 
-    #[cfg(test)]
-    fn connect_udp(&self, target: SocketAddr) -> io::Result<UdpSocket> {
+    pub(crate) fn connect_udp(&self, target: SocketAddr) -> io::Result<UdpSocket> {
         self.connect_udp_tagged(target).map(|(udp, _)| udp)
     }
 
@@ -109,6 +108,16 @@ impl Connector {
         let udp = UdpSocket::from_std(socket.into())?;
         udp.connect(target)?;
         Ok((udp, generation))
+    }
+}
+
+impl dns_resolver::Connector for Connector {
+    fn connect_udp(&self, addr: SocketAddr) -> io::Result<UdpSocket> {
+        self.connect_udp(addr)
+    }
+
+    fn connect_tcp(&self, addr: SocketAddr) -> impl Future<Output = io::Result<TcpStream>> + Send {
+        self.connect_tcp(addr)
     }
 }
 
