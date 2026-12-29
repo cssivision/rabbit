@@ -79,12 +79,13 @@ fn udp_relay_across_cipher_families_and_isolates_peers() {
                 mode: Mode::UdpOnly,
             })?;
             let client = Client::new(&config::Client {
-                local_addr: client_addr,
+                local_addr: Some(client_addr),
                 server_addr,
                 password,
                 method,
                 mode: Mode::TcpAndUdp,
                 udp_associate_addr: None,
+                tun: None,
             })?;
 
             let srv_fut = pin!(async {
@@ -302,12 +303,13 @@ fn udp_wire_replays_are_dropped_in_both_directions() {
             mode: Mode::UdpOnly,
         })?;
         let client = Client::new(&config::Client {
-            local_addr: client_addr,
+            local_addr: Some(client_addr),
             server_addr: mitm_addr,
             password,
             method,
             mode: Mode::UdpOnly,
             udp_associate_addr: None,
+            tun: None,
         })?;
 
         let mitm_fut = pin!(async {
@@ -385,12 +387,13 @@ fn udp_corrupt_and_wrong_key_packets_are_dropped_without_disrupting_valid_peers(
             let bad_cli_port = reserve_udp()?;
             let bad_client_addr = bad_cli_port.local_addr()?;
             let bad_client = Client::new(&config::Client {
-                local_addr: bad_client_addr,
+                local_addr: Some(bad_client_addr),
                 server_addr,
                 password: wrong_pass.to_owned(),
                 method,
                 mode: Mode::UdpOnly,
                 udp_associate_addr: None,
+                tun: None,
             })?;
 
             let srv_fut = pin!(async {
@@ -472,20 +475,22 @@ fn udp_associate_advertises_configured_addr_and_supports_override() {
             mode: Mode::UdpOnly,
         })?;
         let tcp_client = Client::new(&config::Client {
-            local_addr: wildcard_tcp,
+            local_addr: Some(wildcard_tcp),
             server_addr,
             password: password.clone(),
             method,
             mode: Mode::TcpOnly,
             udp_associate_addr: Some(advertised_addr),
+            tun: None,
         })?;
         let udp_client = Client::new(&config::Client {
-            local_addr: udp_listen_addr,
+            local_addr: Some(udp_listen_addr),
             server_addr,
             password,
             method,
             mode: Mode::UdpOnly,
             udp_associate_addr: None,
+            tun: None,
         })?;
 
         let srv_fut = pin!(async {
@@ -603,12 +608,13 @@ fn setup_udp_pair(
         mode: Mode::UdpOnly,
     })?;
     let client = Client::new(&config::Client {
-        local_addr: client_addr,
+        local_addr: Some(client_addr),
         server_addr,
         password,
         method,
         mode: Mode::UdpOnly,
         udp_associate_addr: None,
+        tun: None,
     })?;
     Ok((srv_port, cli_port, server, client, client_addr))
 }
@@ -647,12 +653,13 @@ fn ipv6_and_dual_stack_udp_relay_and_associate() {
             mode: Mode::UdpOnly,
         })?;
         let client = Client::new(&config::Client {
-            local_addr: cli_bind,
+            local_addr: Some(cli_bind),
             server_addr: srv_v6,
             password,
             method,
             mode: Mode::TcpAndUdp,
             udp_associate_addr: None,
+            tun: None,
         })?;
 
         let srv_fut = pin!(async {

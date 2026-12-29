@@ -1,3 +1,6 @@
+mod fakeip;
+
+use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::str::FromStr;
 use std::sync::{Arc, Mutex};
@@ -13,8 +16,8 @@ use domain::base::question::Question;
 use domain::base::rdata::ComposeRecordData;
 use domain::rdata::{A, Aaaa, Ptr};
 
-use super::fakeip::FakeIpPool;
 use crate::net::Connector;
+pub(super) use fakeip::FakeIpPool;
 
 const DNS_TTL_FAKE_IP: u32 = 1;
 const DNS_TTL_LOCAL: u32 = 60;
@@ -63,8 +66,26 @@ impl DnsEngine {
         }
     }
 
+    pub(super) async fn resolve_real(&self, host: &str) -> io::Result<Vec<IpAddr>> {
+        let resolver = self.upstream.lock().unwrap().1.clone();
+        let ips = resolver.lookup_host(host).await?;
+        let valid: Vec<IpAddr> = ips
+            .into_iter()
+            .map(|ip| ip.to_canonical())
+            .filter(|&ip| !self.pool.contains(ip) && !ip.is_unspecified())
+            .collect();
+        if valid.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::AddrNotAvailable,
+                format!("no usable real IP resolved for {host}"),
+            ));
+        }
+        Ok(valid)
+    }
+
     /// Updates physical DHCP/system DNS servers (filtering unusable addresses and our own
     /// Fake-IP range) while retaining `fallback` at the tail.
+    #[allow(dead_code)] // Driven by `src/tun/route.rs` in Module 5.
     pub(super) fn set_upstreams(&self, ips: &[IpAddr]) {
         let mut next = Vec::with_capacity(ips.len() + 1);
         for &raw in ips {
@@ -269,11 +290,7 @@ impl DnsEngine {
             if label.len() != 1 || count == 32 {
                 return None;
             }
-            let val = match label.as_bytes()[0] {
-                b @ b'0'..=b'9' => b - b'0',
-                b @ b'a'..=b'f' => b - b'a' + 10,
-                _ => return None,
-            };
+            let val = u8::from_str_radix(label, 16).ok()?;
             bits = (bits << 4) | u128::from(val);
             count += 1;
         }

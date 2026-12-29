@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, ready};
 use std::time::{Duration, Instant};
 
-use async_task::Task;
+use awak::Task;
 use awak::net::UdpSocket;
 use awak::time::{Interval, interval_at};
 use bytes::Bytes;

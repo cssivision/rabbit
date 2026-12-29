@@ -304,7 +304,8 @@ mod tests {
             let ss_key = key.clone();
             let _ss_task = awak::spawn(async move {
                 let (mut sock, _) = ss_listener.accept().await.unwrap();
-                let mut stream = crate::tcp::CryptoStream::server(ss_key, &mut sock);
+                let mut stream =
+                    crate::tcp::CryptoStream::server_with_filter(ss_key, &mut sock, None);
                 let target = crate::tcp::read_target_header(&mut stream, false)
                     .await
                     .unwrap();
@@ -354,7 +355,11 @@ mod tests {
             let proxy_addr = proxy_listener.local_addr().unwrap();
             let _proxy_task = awak::spawn(async move {
                 let (sock, _) = proxy_listener.accept().await.unwrap();
-                let _ = serve(sock, Dialer::new(ss_addr, key)).await;
+                let _ = serve(
+                    sock,
+                    Dialer::with_connector(ss_addr, key, crate::net::Connector::direct()),
+                )
+                .await;
             });
 
             let mut client = TcpStream::connect(proxy_addr).await.unwrap();

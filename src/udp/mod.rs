@@ -21,18 +21,18 @@ static EPOCH: LazyLock<Instant> = LazyLock::new(Instant::now);
 
 /// Lock-free monotonic timestamp shared between UDP `Relay`s and per-session reply tasks.
 #[derive(Clone)]
-struct AtomicInstant(Arc<AtomicU64>);
+pub(crate) struct AtomicInstant(Arc<AtomicU64>);
 
 impl AtomicInstant {
-    fn new(now: Instant) -> Self {
+    pub(crate) fn new(now: Instant) -> Self {
         Self(Arc::new(AtomicU64::new(Self::encode(now))))
     }
 
-    fn update(&self, now: Instant) {
+    pub(crate) fn update(&self, now: Instant) {
         self.0.store(Self::encode(now), Ordering::Relaxed);
     }
 
-    fn get(&self) -> Instant {
+    pub(crate) fn get(&self) -> Instant {
         *EPOCH + Duration::from_millis(self.0.load(Ordering::Relaxed))
     }
 
@@ -44,13 +44,13 @@ impl AtomicInstant {
 
 /// Per-flow outbound datagram sealer used by client flows and server reply tasks.
 #[derive(Clone)]
-enum Sealer {
+pub(crate) enum Sealer {
     Legacy(Key),
     Sip022(Arc<sip022::Sealer>),
 }
 
 impl Sealer {
-    fn seal(&self, addr: &Address, payload: &[u8], dst: &mut Vec<u8>) -> io::Result<()> {
+    pub(crate) fn seal(&self, addr: &Address, payload: &[u8], dst: &mut Vec<u8>) -> io::Result<()> {
         match self {
             Self::Legacy(key) => legacy::seal(key, addr, payload, dst),
             Self::Sip022(session) => session.seal(addr, payload, dst),
@@ -83,13 +83,13 @@ fn client_session(key: &Key) -> io::Result<(Sealer, Opener)> {
 }
 
 /// Server-side UDP datagram codec dispatching between stateless Legacy and stateful SIP022.
-enum Codec {
+pub(crate) enum Codec {
     Legacy(Key),
     Sip022(sip022::Server),
 }
 
 impl Codec {
-    fn new(key: Key) -> io::Result<Self> {
+    pub(crate) fn new(key: Key) -> io::Result<Self> {
         if key.method().is_aead2022() {
             Ok(Self::Sip022(sip022::Server::new(&key)?))
         } else {
@@ -97,7 +97,7 @@ impl Codec {
         }
     }
 
-    fn open<'a>(
+    pub(crate) fn open<'a>(
         &mut self,
         packet: &'a mut [u8],
         now: Instant,
@@ -111,7 +111,7 @@ impl Codec {
         }
     }
 
-    fn sealer(&self, session_id: u64) -> io::Result<Sealer> {
+    pub(crate) fn sealer(&self, session_id: u64) -> io::Result<Sealer> {
         match self {
             Self::Legacy(key) => Ok(Sealer::Legacy(key.clone())),
             Self::Sip022(server) => Ok(Sealer::Sip022(server.sealer(session_id)?)),

@@ -8,7 +8,6 @@ pub mod server;
 mod net;
 mod resolver;
 mod tcp;
-#[cfg_attr(not(test), allow(dead_code))]
 mod tun;
 mod udp;
 

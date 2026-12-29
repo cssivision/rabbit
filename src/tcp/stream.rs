@@ -185,11 +185,6 @@ impl<S> CryptoStream<S> {
         Self::new(key, stream, StreamType::Response, StreamType::Request, None)
     }
 
-    #[cfg(test)]
-    pub(super) fn server(key: Key, stream: S) -> Self {
-        Self::server_with_filter(key, stream, None)
-    }
-
     pub(super) fn server_with_filter(
         key: Key,
         stream: S,
@@ -323,10 +318,10 @@ impl Reader {
     }
 
     fn poll_read_seed<S>(
+        cx: &mut Context<'_>,
         key: &Key,
         peer_seed: &mut [u8],
         seed_filled: &mut usize,
-        cx: &mut Context<'_>,
         stream: &mut S,
     ) -> Poll<io::Result<Option<Decryptor>>>
     where
@@ -365,10 +360,10 @@ impl Reader {
         let dec = match &mut self.dec {
             Some(dec) => dec,
             None => match ready!(Self::poll_read_seed(
+                cx,
                 &self.key,
                 &mut self.peer_seed,
                 &mut self.seed_filled,
-                cx,
                 stream,
             ))? {
                 Some(dec) => self.dec.insert(dec),
@@ -762,6 +757,10 @@ mod tests {
     use crate::cipher::Method;
     use crate::tcp::read_target_header;
 
+    fn server_stream<S>(key: Key, stream: S) -> CryptoStream<S> {
+        CryptoStream::server_with_filter(key, stream, None)
+    }
+
     #[derive(Default)]
     struct LimitedWriter {
         remaining: usize,
@@ -917,7 +916,7 @@ mod tests {
 
         awak::block_on(async {
             let wire = client_wire(&key, &[&header]).await;
-            let mut server = CryptoStream::server(key, Cursor::new(wire));
+            let mut server = server_stream(key, Cursor::new(wire));
             let err = read_target_header(&mut server, true).await.unwrap_err();
             assert_eq!(err.kind(), io::ErrorKind::InvalidData);
             assert!(err.to_string().contains("padding length exceeds 900"));
@@ -932,7 +931,7 @@ mod tests {
 
         awak::block_on(async {
             let wire = client_wire(&key, &[&header]).await;
-            let mut server = CryptoStream::server(key, Cursor::new(wire));
+            let mut server = server_stream(key, Cursor::new(wire));
             let err = read_target_header(&mut server, true).await.unwrap_err();
             assert_eq!(err.kind(), io::ErrorKind::InvalidData);
             assert!(err.to_string().contains("no payload in first data chunk"));
@@ -947,7 +946,7 @@ mod tests {
 
         awak::block_on(async {
             let wire = client_wire(&key, &[&header]).await;
-            let mut server = CryptoStream::server(key, Cursor::new(wire));
+            let mut server = server_stream(key, Cursor::new(wire));
             let parsed = read_target_header(&mut server, true).await.unwrap();
             assert_eq!(parsed, target);
         });
@@ -961,7 +960,7 @@ mod tests {
 
         awak::block_on(async {
             let wire = client_wire(&key, &[&header]).await;
-            let mut server = CryptoStream::server(key, Cursor::new(wire));
+            let mut server = server_stream(key, Cursor::new(wire));
             let parsed = read_target_header(&mut server, true).await.unwrap();
             assert_eq!(parsed, target);
         });
@@ -976,7 +975,7 @@ mod tests {
 
         awak::block_on(async {
             let wire = client_wire(&key, &[&header[..split], &header[split..]]).await;
-            let mut server = CryptoStream::server(key, Cursor::new(wire));
+            let mut server = server_stream(key, Cursor::new(wire));
             let parsed = read_target_header(&mut server, true).await.unwrap();
             assert_eq!(parsed, target);
         });
@@ -1027,7 +1026,7 @@ mod tests {
 
             writer.close().await.unwrap();
             assert!(writer.stream.closed);
-            let mut reader = CryptoStream::server(key, Cursor::new(writer.stream.wire));
+            let mut reader = server_stream(key, Cursor::new(writer.stream.wire));
             let mut plaintext = Vec::new();
             reader.read_to_end(&mut plaintext).await.unwrap();
             assert_eq!(plaintext, [input.as_slice(), tail].concat());
@@ -1052,7 +1051,7 @@ mod tests {
                 }
                 writer.close().await.unwrap();
 
-                let mut reader = CryptoStream::server(
+                let mut reader = server_stream(
                     key,
                     DripReader {
                         wire: writer.stream,
@@ -1118,7 +1117,7 @@ mod tests {
         let aead2022_key = Key::new(Method::Blake3Aes128Gcm, "cCOgj5XnbkAoGKhaT/qBqA==").unwrap();
 
         awak::block_on(async {
-            let mut empty_reader = CryptoStream::server(aead_key.clone(), Cursor::new(Vec::new()));
+            let mut empty_reader = server_stream(aead_key.clone(), Cursor::new(Vec::new()));
             let mut out = Vec::new();
             empty_reader.read_to_end(&mut out).await.unwrap();
             assert!(out.is_empty());
@@ -1128,8 +1127,7 @@ mod tests {
             writer.write_all(b"hello").await.unwrap();
             let wire = writer.stream;
             for cut in [5usize, 16 + 5, 16 + 18 + 3] {
-                let mut reader =
-                    CryptoStream::server(aead_key.clone(), Cursor::new(wire[..cut].to_vec()));
+                let mut reader = server_stream(aead_key.clone(), Cursor::new(wire[..cut].to_vec()));
                 let err = reader.read_to_end(&mut Vec::new()).await.unwrap_err();
                 assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof, "cut={cut}");
             }
@@ -1139,10 +1137,8 @@ mod tests {
             w2022.write_all(b"hello").await.unwrap();
             let wire2022 = w2022.stream;
             for cut in [16usize, 16 + 10] {
-                let mut reader = CryptoStream::server(
-                    aead2022_key.clone(),
-                    Cursor::new(wire2022[..cut].to_vec()),
-                );
+                let mut reader =
+                    server_stream(aead2022_key.clone(), Cursor::new(wire2022[..cut].to_vec()));
                 let err = reader.read_to_end(&mut Vec::new()).await.unwrap_err();
                 assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof, "cut2022={cut}");
             }
@@ -1165,7 +1161,7 @@ mod tests {
                 })
                 .unwrap();
 
-                let mut reader = CryptoStream::server(key.clone(), Cursor::new(wire.to_vec()));
+                let mut reader = server_stream(key.clone(), Cursor::new(wire.to_vec()));
                 let err = reader.read(&mut [0u8; 16]).await.unwrap_err();
                 assert_eq!(err.kind(), io::ErrorKind::InvalidData, "len={bad_len:#x}");
             }
@@ -1186,7 +1182,7 @@ mod tests {
             );
             client.write_all(b"ping").await.unwrap();
 
-            let mut server = CryptoStream::server(
+            let mut server = server_stream(
                 key,
                 MockDuplex {
                     inbound: Cursor::new(client.stream.outbound.clone()),

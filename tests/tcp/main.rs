@@ -117,12 +117,13 @@ fn concurrent_multi_stream_bulk_relay() {
             mode: Mode::TcpOnly,
         })?;
         let client = Client::new(&config::Client {
-            local_addr,
+            local_addr: Some(local_addr),
             server_addr: relay_addr,
             password,
             method,
             mode: Mode::TcpOnly,
             udp_associate_addr: None,
+            tun: None,
         })?;
 
         let relay = pin!(async {
@@ -199,20 +200,22 @@ fn domain_target_and_wrong_key_rejection() {
             mode: Mode::TcpOnly,
         })?;
         let good_client = Client::new(&config::Client {
-            local_addr: good_client_addr,
+            local_addr: Some(good_client_addr),
             server_addr: relay_addr,
             password: good_password,
             method,
             mode: Mode::TcpOnly,
             udp_associate_addr: None,
+            tun: None,
         })?;
         let bad_client = Client::new(&config::Client {
-            local_addr: bad_client_addr,
+            local_addr: Some(bad_client_addr),
             server_addr: relay_addr,
             password: bad_password,
             method,
             mode: Mode::TcpOnly,
             udp_associate_addr: None,
+            tun: None,
         })?;
 
         let relay = pin!(async {
@@ -309,12 +312,13 @@ fn tcp_only_listener_rejects_udp_associate() {
             let client_addr = client_port.local_addr()?;
 
             let client = Client::new(&config::Client {
-                local_addr: client_addr,
+                local_addr: Some(client_addr),
                 server_addr: "127.0.0.1:9000".parse().unwrap(),
                 password: password_for(Method::Blake3Aes128Gcm).to_owned(),
                 method: Method::Blake3Aes128Gcm,
                 mode: Mode::TcpOnly,
                 udp_associate_addr: None,
+                tun: None,
             })?;
 
             drop(client_port);
@@ -344,12 +348,13 @@ fn tcp_only_listener_rejects_udp_associate() {
 #[test]
 fn invalid_aead2022_psk_fails_synchronously_in_new() {
     let bad_client = config::Client {
-        local_addr: "127.0.0.1:0".parse().unwrap(),
+        local_addr: Some("127.0.0.1:0".parse().unwrap()),
         server_addr: "127.0.0.1:9000".parse().unwrap(),
         password: "not-a-valid-16b-psk".to_owned(),
         method: Method::Blake3Aes128Gcm,
         mode: Mode::TcpOnly,
         udp_associate_addr: None,
+        tun: None,
     };
     assert!(Client::new(&bad_client).is_err());
 
@@ -399,12 +404,13 @@ fn aead2022_tcp_wire_replay_is_rejected_by_server() {
             mode: Mode::TcpOnly,
         })?;
         let client = Client::new(&config::Client {
-            local_addr: client_addr,
+            local_addr: Some(client_addr),
             server_addr: SocketAddr::V4(tap_addr),
             password,
             method,
             mode: Mode::TcpOnly,
             udp_associate_addr: None,
+            tun: None,
         })?;
 
         let srv_fut = pin!(async {
@@ -531,12 +537,13 @@ async fn run_relay(
         mode: Mode::TcpOnly,
     })?;
     let client = Client::new(&config::Client {
-        local_addr,
+        local_addr: Some(local_addr),
         server_addr: relay_addr,
         password,
         method,
         mode: Mode::TcpOnly,
         udp_associate_addr: None,
+        tun: None,
     })?;
 
     let relay = pin!(async {
@@ -630,12 +637,13 @@ fn ipv6_and_dual_stack_tcp_relay() {
             mode: Mode::TcpOnly,
         })?;
         let client = Client::new(&config::Client {
-            local_addr: cli_bind,
+            local_addr: Some(cli_bind),
             server_addr: srv_v6,
             password,
             method,
             mode: Mode::TcpOnly,
             udp_associate_addr: None,
+            tun: None,
         })?;
 
         let srv_fut = pin!(async {

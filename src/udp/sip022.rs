@@ -230,7 +230,7 @@ impl Cipher {
 }
 
 /// Outbound SIP022 session sealer with pre-derived subkey and monotonic packet counter.
-pub(super) struct Sealer {
+pub(crate) struct Sealer {
     cipher: Arc<Cipher>,
     subkey: Option<AeadCipher>,
     session_id: u64,
@@ -344,7 +344,7 @@ struct Session {
 }
 
 /// Server-side SIP022 codec unifying inbound subkey caching, replay protection, and outbound state.
-pub(super) struct Server {
+pub(crate) struct Server {
     cipher: Arc<Cipher>,
     sessions: HashMap<u64, Session>,
 }

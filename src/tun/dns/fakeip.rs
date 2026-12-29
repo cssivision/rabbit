@@ -31,7 +31,7 @@ const RESERVED_V6_CIDRS: &[Ipv6Cidr] = &[
 /// Pairs each IPv4 Fake-IP with a deterministic IPv6 Fake-IP at the identical subnet offset
 /// (`offset = v4 - v4_net`, `v6 = v6_net | offset`), sharing a single `Vec<Entry>`, CLOCK
 /// `used` bit, and `<ipv4>\t<domain>` snapshot across both address families.
-pub(super) struct FakeIpPool {
+pub(in crate::tun) struct FakeIpPool {
     v4_cidr: Ipv4Cidr,
     v6_cidr: Ipv6Cidr,
     reserved: Box<[Ipv4Addr]>,
@@ -56,7 +56,7 @@ struct PoolInner {
 }
 
 impl FakeIpPool {
-    pub(super) fn new(
+    pub(in crate::tun) fn new(
         v4_cidr: Ipv4Cidr,
         v6_cidr: Ipv6Cidr,
         extra_reserved: &[IpAddr],
@@ -144,30 +144,32 @@ impl FakeIpPool {
         Ok(pool)
     }
 
-    pub(super) fn v4_cidr(&self) -> Ipv4Cidr {
+    pub(in crate::tun) fn v4_cidr(&self) -> Ipv4Cidr {
         self.v4_cidr
     }
 
-    pub(super) fn v6_cidr(&self) -> Ipv6Cidr {
-        self.v6_cidr
+    pub(in crate::tun) fn tun_v4(&self) -> Ipv4Addr {
+        Ipv4Addr::from_bits(self.v4_cidr.address().to_bits() + 1)
     }
 
-    pub(super) fn contains(&self, ip: impl Into<IpAddr>) -> bool {
+    pub(in crate::tun) fn dns_v4(&self) -> Ipv4Addr {
+        Ipv4Addr::from_bits(self.v4_cidr.address().to_bits() + 2)
+    }
+
+    pub(in crate::tun) fn tun_v6_cidr(&self) -> Ipv6Cidr {
+        let addr = Ipv6Addr::from_bits(self.v6_cidr.address().to_bits() | 1);
+        Ipv6Cidr::new(addr, self.v6_cidr.prefix_len())
+    }
+
+    pub(in crate::tun) fn contains(&self, ip: impl Into<IpAddr>) -> bool {
         match ip.into().to_canonical() {
             IpAddr::V4(v4) => self.v4_cidr.contains_addr(&v4),
             IpAddr::V6(v6) => self.v6_cidr.contains_addr(&v6),
         }
     }
 
-    /// Returns `true` if `ip` belongs to the allocatable Fake-IP lease range
-    /// (excluding network, broadcast, reserved TUN/DNS addresses, and out-of-offset IPv6 hosts).
-    pub(super) fn is_usable_ip(&self, ip: impl Into<IpAddr>) -> bool {
-        self.to_slot_v4(ip.into())
-            .is_some_and(|v4| self.reserved.binary_search(&v4).is_err())
-    }
-
     /// Allocates or returns the IPv4 Fake-IP for `domain`, marking existing entries as used.
-    pub(super) fn allocate_v4(&self, domain: &str) -> Option<Ipv4Addr> {
+    pub(in crate::tun) fn allocate_v4(&self, domain: &str) -> Option<Ipv4Addr> {
         let norm = normalize_domain(domain)?;
         let mut guard = self.inner.lock().unwrap();
         let inner = &mut *guard;
@@ -210,7 +212,7 @@ impl FakeIpPool {
     }
 
     /// Allocates or returns the paired IPv6 Fake-IP for `domain` at the identical slot offset.
-    pub(super) fn allocate_v6(&self, domain: &str) -> Option<Ipv6Addr> {
+    pub(in crate::tun) fn allocate_v6(&self, domain: &str) -> Option<Ipv6Addr> {
         let v4 = self.allocate_v4(domain)?;
         let offset = v4.to_bits() - self.v4_cidr.address().to_bits();
         Some(Ipv6Addr::from_bits(
@@ -219,7 +221,7 @@ impl FakeIpPool {
     }
 
     /// Looks up the domain mapped to `ip` (`V4` or `V6`) and marks it as used for CLOCK retention.
-    pub(super) fn lookup(&self, ip: impl Into<IpAddr>) -> Option<Arc<str>> {
+    pub(in crate::tun) fn lookup(&self, ip: impl Into<IpAddr>) -> Option<Arc<str>> {
         let v4 = self.to_slot_v4(ip.into())?;
         let mut guard = self.inner.lock().unwrap();
         let idx = *guard.by_ip.get(&v4)?;
@@ -229,7 +231,7 @@ impl FakeIpPool {
     }
 
     /// Read-only reverse lookup (`V4` or `V6`) that does not alter CLOCK `used` bits or `dirty`.
-    pub(super) fn peek(&self, ip: impl Into<IpAddr>) -> Option<Arc<str>> {
+    pub(in crate::tun) fn peek(&self, ip: impl Into<IpAddr>) -> Option<Arc<str>> {
         let v4 = self.to_slot_v4(ip.into())?;
         let guard = self.inner.lock().unwrap();
         let idx = *guard.by_ip.get(&v4)?;
@@ -238,7 +240,7 @@ impl FakeIpPool {
 
     /// Atomically persists cold-first mappings to the snapshot file.
     /// Skips disk I/O when `!dirty` and either the pool is empty or the file already exists.
-    pub(super) fn save_snapshot(&self) -> io::Result<()> {
+    pub(in crate::tun) fn save_snapshot(&self) -> io::Result<()> {
         let records = {
             let mut guard = self.inner.lock().unwrap();
             if !guard.dirty && (guard.entries.is_empty() || self.snapshot.exists()) {
@@ -550,26 +552,31 @@ mod tests {
         let extra = [IpAddr::V6("fc00::5".parse().unwrap())];
         let pool = FakeIpPool::new(v4_cidr, v6_cidr, &extra, temp_snapshot_path()).unwrap();
         assert_eq!(pool.v4_cidr(), "198.18.0.0/29".parse().unwrap());
-        assert_eq!(pool.v6_cidr(), "fc00::/64".parse().unwrap());
+        assert_eq!(pool.v6_cidr, "fc00::/64".parse().unwrap());
+
+        let is_usable = |ip: IpAddr| {
+            pool.to_slot_v4(ip)
+                .is_some_and(|v4| pool.reserved.binary_search(&v4).is_err())
+        };
 
         for reserved_offset in [0u8, 1, 2, 3, 5, 7] {
             let v4 = Ipv4Addr::new(198, 18, 0, reserved_offset);
             let v6 = Ipv6Addr::new(0xfc00, 0, 0, 0, 0, 0, 0, u16::from(reserved_offset));
             assert!(pool.contains(v4));
             assert!(pool.contains(v6));
-            assert!(!pool.is_usable_ip(v4));
-            assert!(!pool.is_usable_ip(v6));
+            assert!(!is_usable(v4.into()));
+            assert!(!is_usable(v6.into()));
         }
         // `fc00::dead` is inside `fc00::/64` (`contains == true`), but beyond `/29` max offset `7`.
         let orphan_v6: Ipv6Addr = "fc00::dead".parse().unwrap();
         assert!(pool.contains(orphan_v6));
-        assert!(!pool.is_usable_ip(orphan_v6));
+        assert!(!is_usable(orphan_v6.into()));
 
         for usable_offset in [4u8, 6] {
             let v4 = Ipv4Addr::new(198, 18, 0, usable_offset);
             let v6 = Ipv6Addr::new(0xfc00, 0, 0, 0, 0, 0, 0, u16::from(usable_offset));
-            assert!(pool.is_usable_ip(v4));
-            assert!(pool.is_usable_ip(v6));
+            assert!(is_usable(v4.into()));
+            assert!(is_usable(v6.into()));
         }
         assert!(!pool.contains(Ipv4Addr::new(198, 18, 0, 8)));
         assert!(!pool.contains("fd00::4".parse::<Ipv6Addr>().unwrap()));

@@ -15,15 +15,12 @@ const FIRST_BYTE_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub(crate) async fn serve(
     local_addr: SocketAddr,
-    server_addr: SocketAddr,
-    key: Key,
+    dialer: Dialer,
     udp_addr: Option<SocketAddr>,
 ) -> io::Result<()> {
     let listener = bind_tcp(local_addr)?;
     log::info!("listening for SOCKS5 and HTTP on {local_addr}");
-    Relay::new(listener, Dialer::new(server_addr, key), udp_addr)
-        .run()
-        .await
+    Relay::new(listener, dialer, udp_addr).run().await
 }
 
 #[derive(Clone)]
@@ -34,11 +31,6 @@ pub(crate) struct Dialer {
 }
 
 impl Dialer {
-    pub(crate) fn new(server_addr: SocketAddr, key: Key) -> Self {
-        Self::with_connector(server_addr, key, Connector::direct())
-    }
-
-    #[allow(dead_code)] // Used by `src/tun/stack.rs` in Module 4.
     pub(crate) fn with_connector(server_addr: SocketAddr, key: Key, connector: Connector) -> Self {
         Self {
             server_addr,

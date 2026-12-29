@@ -17,7 +17,6 @@ getopts = "0.2"
 rand = "0.10"
 md5 = "0.8"
 awak = "0.2.50"
-async-task = "4.7"
 hyper = { version = "1", features = ["client", "server", "http1"] }
 http-body-util = "0.1"
 hyper-rt = "0.1"
@@ -26,14 +25,14 @@ domain = { version = "0.13", features = ["bytes"] }
 smoltcp = { version = "0.14", default-features = false, features = [
     "std",
     "log",
+    "async",
     "medium-ip",
     "proto-ipv4",
     "proto-ipv6",
     "socket-tcp",
-    "socket-udp",
-    "socket-icmp",
     "auto-icmp-echo-reply",
 ] }
+maxminddb = "0.34"
 aes = "0.9"
 camellia = "0.2"
 socket2 = { version = "0.6", features = ["all"] }

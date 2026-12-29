@@ -1,6 +1,8 @@
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::fmt;
 use std::future::Future;
+use std::hash::Hash;
 use std::io;
 use std::net::SocketAddr;
 use std::pin::Pin;
@@ -8,7 +10,7 @@ use std::sync::Arc;
 use std::task::{Context, Poll, ready};
 use std::time::{Duration, Instant};
 
-use async_task::Task;
+use awak::Task;
 use awak::net::UdpSocket;
 use awak::time::{Interval, interval_at};
 use bytes::Bytes;
@@ -25,10 +27,10 @@ const MAX_BATCH_PACKETS: usize = 64;
 const MAX_CLIENT_SESSIONS: usize = 1024;
 
 /// Delivers decrypted upstream UDP replies back to a local peer (SOCKS5 socket or TUN device).
-pub(crate) trait Downstream: Send + Sync + 'static {
+pub(crate) trait Downstream<K = SocketAddr>: Send + Sync + 'static {
     fn send_to<'a>(
         &'a self,
-        peer: SocketAddr,
+        key: K,
         remote_src: &'a Address,
         payload: &'a [u8],
         scratch: &'a mut Vec<u8>,
@@ -50,14 +52,10 @@ impl Downstream for Socks5Downstream {
     }
 }
 
-pub(crate) async fn serve(
-    local_addr: SocketAddr,
-    server_addr: SocketAddr,
-    key: Key,
-) -> io::Result<()> {
+pub(crate) async fn serve(local_addr: SocketAddr, dialer: Dialer) -> io::Result<()> {
     let socket = bind_udp(local_addr)?;
     log::info!("listening for SOCKS5 UDP on {local_addr}");
-    Relay::new(socket, Dialer::new(server_addr, key)).await
+    Relay::new(socket, dialer).await
 }
 
 #[derive(Clone)]
@@ -68,11 +66,6 @@ pub(crate) struct Dialer {
 }
 
 impl Dialer {
-    pub(crate) fn new(server_addr: SocketAddr, key: Key) -> Self {
-        Self::with_connector(server_addr, key, Connector::direct())
-    }
-
-    #[allow(dead_code)] // Used by `src/tun/stack.rs` in Module 4.
     pub(crate) fn with_connector(server_addr: SocketAddr, key: Key, connector: Connector) -> Self {
         Self {
             server_addr,
@@ -85,7 +78,11 @@ impl Dialer {
         self.connector.generation()
     }
 
-    fn connect<D: Downstream>(&self, downstream: Arc<D>, peer: SocketAddr) -> io::Result<Session> {
+    fn connect<K, D>(&self, downstream: Arc<D>, key: K) -> io::Result<Session>
+    where
+        K: Copy + fmt::Display + Send + Sync + 'static,
+        D: Downstream<K>,
+    {
         let (sealer, mut opener) = client_session(&self.key)?;
         let (upstream, generation) = self.connector.connect_udp_tagged(self.server_addr)?;
         let upstream = Arc::new(upstream);
@@ -119,17 +116,14 @@ impl Dialer {
                         Ok(v) if v.1.len() <= MAX_PAYLOAD => v,
                         Ok(_) => continue,
                         Err(e) => {
-                            log::debug!("UDP client open reply for {peer}: {e}");
+                            log::debug!("UDP client open reply for {key}: {e}");
                             continue;
                         }
                     };
 
                     last_active.update(Instant::now());
-                    if let Err(e) = downstream
-                        .send_to(peer, &source, plain, &mut send_buf)
-                        .await
-                    {
-                        log::debug!("UDP client reply to {peer}: {e}");
+                    if let Err(e) = downstream.send_to(key, &source, plain, &mut send_buf).await {
+                        log::debug!("UDP client reply to {key}: {e}");
                     }
                 }
             })
@@ -215,15 +209,19 @@ impl Session {
 }
 
 /// Bounded, NIC-generation-aware encrypted UDP session table shared by SOCKS5 and TUN.
-pub(crate) struct SessionManager<D> {
+pub(crate) struct SessionManager<D, K = SocketAddr> {
     dialer: Dialer,
     downstream: Arc<D>,
-    sessions: HashMap<SocketAddr, Session>,
-    stalled: HashSet<SocketAddr>,
+    sessions: HashMap<K, Session>,
+    stalled: HashSet<K>,
     send_buf: Vec<u8>,
 }
 
-impl<D: Downstream> SessionManager<D> {
+impl<D, K> SessionManager<D, K>
+where
+    K: Eq + Hash + Copy + fmt::Display + Send + Sync + 'static,
+    D: Downstream<K>,
+{
     pub(crate) fn new(dialer: Dialer, downstream: Arc<D>) -> Self {
         Self {
             dialer,
@@ -237,38 +235,38 @@ impl<D: Downstream> SessionManager<D> {
     pub(crate) fn poll_send_to(
         &mut self,
         cx: &mut Context,
-        peer: SocketAddr,
+        key: K,
         target: &Address,
         payload: &[u8],
     ) -> io::Result<()> {
         let current_gen = self.dialer.generation();
-        if let Some(existing) = self.sessions.get(&peer)
+        if let Some(existing) = self.sessions.get(&key)
             && existing.generation != current_gen
         {
-            self.sessions.remove(&peer);
-            self.stalled.remove(&peer);
+            self.sessions.remove(&key);
+            self.stalled.remove(&key);
         }
 
-        if !self.sessions.contains_key(&peer) && self.sessions.len() >= MAX_CLIENT_SESSIONS {
+        if !self.sessions.contains_key(&key) && self.sessions.len() >= MAX_CLIENT_SESSIONS {
             self.evict_lru();
         }
 
-        let session = match self.sessions.entry(peer) {
+        let session = match self.sessions.entry(key) {
             Entry::Occupied(occupied) => occupied.into_mut(),
             Entry::Vacant(vacant) => {
-                vacant.insert(self.dialer.connect(Arc::clone(&self.downstream), peer)?)
+                vacant.insert(self.dialer.connect(Arc::clone(&self.downstream), key)?)
             }
         };
 
         match session.poll_send(cx, target, payload, &mut self.send_buf) {
             Poll::Ready(Ok(())) => Ok(()),
             Poll::Pending => {
-                self.stalled.insert(peer);
+                self.stalled.insert(key);
                 Ok(())
             }
             Poll::Ready(Err(e)) => {
-                self.sessions.remove(&peer);
-                self.stalled.remove(&peer);
+                self.sessions.remove(&key);
+                self.stalled.remove(&key);
                 Err(e)
             }
         }
@@ -279,12 +277,12 @@ impl<D: Downstream> SessionManager<D> {
             return;
         }
         let current_gen = self.dialer.generation();
-        self.stalled.retain(|peer| {
-            let Some(session) = self.sessions.get_mut(peer) else {
+        self.stalled.retain(|key| {
+            let Some(session) = self.sessions.get_mut(key) else {
                 return false;
             };
             if session.generation != current_gen {
-                self.sessions.remove(peer);
+                self.sessions.remove(key);
                 return false;
             }
             match session.poll_flush(cx) {
@@ -292,7 +290,7 @@ impl<D: Downstream> SessionManager<D> {
                 Poll::Ready(Ok(())) => false,
                 Poll::Ready(Err(e)) => {
                     log::debug!("UDP client upstream send: {e}");
-                    self.sessions.remove(peer);
+                    self.sessions.remove(key);
                     false
                 }
             }
@@ -304,7 +302,7 @@ impl<D: Downstream> SessionManager<D> {
         self.sessions
             .retain(|_, session| session.generation == current_gen && session.active(now, idle));
         if !self.stalled.is_empty() {
-            self.stalled.retain(|peer| self.sessions.contains_key(peer));
+            self.stalled.retain(|key| self.sessions.contains_key(key));
         }
     }
 
@@ -313,7 +311,7 @@ impl<D: Downstream> SessionManager<D> {
             .sessions
             .iter()
             .min_by_key(|(_, s)| s.last_active.get())
-            .map(|(&addr, _)| addr)
+            .map(|(&key, _)| key)
         {
             self.sessions.remove(&victim);
             self.stalled.remove(&victim);
@@ -397,7 +395,10 @@ mod tests {
             let server_addr = server_sock.local_addr().unwrap();
             let local_sock = bind_udp((Ipv4Addr::LOCALHOST, 0).into()).unwrap();
             let key = Key::new(Method::Blake3Aes128Gcm, "cCOgj5XnbkAoGKhaT/qBqA==").unwrap();
-            let mut relay = Relay::new(local_sock, Dialer::new(server_addr, key));
+            let mut relay = Relay::new(
+                local_sock,
+                Dialer::with_connector(server_addr, key, Connector::direct()),
+            );
 
             let base = Instant::now();
             let t_late = base + Duration::from_secs(20);
@@ -519,7 +520,10 @@ mod tests {
             let local_sock = bind_udp((Ipv4Addr::LOCALHOST, 0).into()).unwrap();
             let downstream = Arc::new(Socks5Downstream(local_sock));
             let key = Key::new(Method::Blake3Aes128Gcm, "cCOgj5XnbkAoGKhaT/qBqA==").unwrap();
-            let mut manager = SessionManager::new(Dialer::new(server_addr, key), downstream);
+            let mut manager = SessionManager::new(
+                Dialer::with_connector(server_addr, key, Connector::direct()),
+                downstream,
+            );
 
             let t0 = Instant::now();
             let peer1: SocketAddr = (Ipv4Addr::LOCALHOST, 42001).into();
@@ -558,7 +562,10 @@ mod tests {
 
             let key = Key::new(Method::Blake3Aes128Gcm, "cCOgj5XnbkAoGKhaT/qBqA==").unwrap();
             let mut server_codec = super::super::Codec::new(key.clone()).unwrap();
-            let mut relay = Relay::new(local_sock, Dialer::new(server_addr, key));
+            let mut relay = Relay::new(
+                local_sock,
+                Dialer::with_connector(server_addr, key, Connector::direct()),
+            );
 
             let target = Address::Socket((Ipv4Addr::LOCALHOST, 5353).into());
             let mut session = relay
@@ -618,7 +625,7 @@ mod tests {
             let mut server_codec = super::super::Codec::new(key.clone()).unwrap();
             let target = Address::Socket((Ipv4Addr::LOCALHOST, 5353).into());
 
-            let mut session = Dialer::new(server_addr, key)
+            let mut session = Dialer::with_connector(server_addr, key, Connector::direct())
                 .connect(downstream, peer_addr)
                 .unwrap();
             let mut send_buf = Vec::new();

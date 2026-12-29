@@ -93,20 +93,37 @@ impl Connector {
     /// whose interface index was applied to it.
     pub(crate) fn connect_udp_tagged(&self, target: SocketAddr) -> io::Result<(UdpSocket, u32)> {
         let target = canonical_addr(target);
+        let (udp, generation) = self.bind_udp_for(target.is_ipv4(), target.ip().is_loopback())?;
+        udp.connect(target)?;
+        Ok((udp, generation))
+    }
+
+    /// Creates an unconnected outbound UDP socket together with the exact `generation` snapshot
+    /// whose interface index was applied to it (used for Full-Cone `DIRECT` NAT sessions).
+    pub(crate) fn bind_udp_tagged(&self, ipv4: bool) -> io::Result<(UdpSocket, u32)> {
+        self.bind_udp_for(ipv4, false)
+    }
+
+    fn bind_udp_for(&self, ipv4: bool, exempt_bind: bool) -> io::Result<(UdpSocket, u32)> {
         let (index, generation) = self.snapshot();
-        let local = if target.is_ipv4() {
+        let local = if ipv4 {
             SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0))
         } else {
             SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0))
         };
         let socket = Socket::new(Domain::for_address(local), Type::DGRAM, Some(Protocol::UDP))?;
-        apply_device_index(&socket, index, target)?;
+        if !exempt_bind && let Some(index) = index {
+            if ipv4 {
+                socket.bind_device_by_index_v4(Some(index))?;
+            } else {
+                socket.bind_device_by_index_v6(Some(index))?;
+            }
+        }
         socket.set_nonblocking(true)?;
         socket.bind(&local.into())?;
         let _ = socket.set_recv_buffer_size(SOCKET_BUF_SIZE);
         let _ = socket.set_send_buffer_size(SOCKET_BUF_SIZE);
         let udp = UdpSocket::from_std(socket.into())?;
-        udp.connect(target)?;
         Ok((udp, generation))
     }
 }
