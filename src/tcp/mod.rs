@@ -25,14 +25,18 @@ fn is_transient_accept_error(e: &io::Error) -> bool {
     )
 }
 
-pub(crate) async fn tunnel<A, B>(a: &mut A, b: &mut B, buf_size: usize) -> io::Result<(u64, u64)>
+pub(crate) async fn tunnel<L, R>(
+    local: &mut L,
+    remote: &mut R,
+    buf_size: usize,
+) -> io::Result<(u64, u64)>
 where
-    A: AsyncRead + AsyncWrite + Unpin + ?Sized,
-    B: AsyncRead + AsyncWrite + Unpin + ?Sized,
+    L: AsyncRead + AsyncWrite + Unpin + ?Sized,
+    R: AsyncRead + AsyncWrite + Unpin + ?Sized,
 {
     let buf_size = buf_size.min(consts::COPY_BUF_SIZE);
     let (n1, n2) = IdleTimeout::new(
-        copy_bidirectional_with_sizes(a, b, buf_size),
+        copy_bidirectional_with_sizes(local, remote, buf_size),
         consts::TCP_IDLE_TIMEOUT,
         consts::CHECK_INTERVAL,
     )

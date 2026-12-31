@@ -21,7 +21,7 @@ use crate::net::{Connector, canonical_addr};
 pub(super) use fake_ip::FakeIpPool;
 
 /// Transport-agnostic Fake-IP DNS engine serving both UDP `:53` and virtual-DNS TCP `:53`.
-pub(super) struct DnsEngine {
+pub(super) struct Engine {
     pool: Arc<FakeIpPool>,
     always_real_ip: Vec<DomainPattern>,
     connector: Connector,
@@ -29,10 +29,10 @@ pub(super) struct DnsEngine {
     upstream: Mutex<(Vec<SocketAddr>, Resolver<Connector>)>,
 }
 
-impl DnsEngine {
+impl Engine {
     pub(super) fn new(pool: Arc<FakeIpPool>, connector: Connector, upstream: SocketAddr) -> Self {
         let fallback = canonical_addr(upstream);
-        let always_real_ip = consts::DEFAULT_ALWAYS_REAL_IP
+        let always_real_ip = consts::DNS_ALWAYS_REAL_IP
             .iter()
             .filter_map(|r| DomainPattern::parse(r))
             .collect();
@@ -112,9 +112,8 @@ impl DnsEngine {
         Resolver::from_conf(conf).with_connector(connector.clone())
     }
 
-    /// Processes a raw DNS wire query and returns the wire response, or `None` if the
-    /// packet should be silently dropped (truncated `< 12`-byte garbage or `QR=1` response).
-    pub(super) async fn exchange(&self, req_bytes: &[u8]) -> Option<Vec<u8>> {
+    /// Synthesizes a DNS wire response synchronously when no upstream I/O is needed.
+    pub(super) fn try_exchange(&self, req_bytes: &[u8]) -> Option<Vec<u8>> {
         let req = Message::from_octets(req_bytes).ok()?;
         let hdr = req.header();
         if hdr.qr() {
@@ -148,9 +147,28 @@ impl DnsEngine {
             return Some(reply.empty(Rcode::NXDOMAIN));
         };
 
-        if let Some(resp) = self.synthesize(&host, question.qtype(), reply) {
+        self.synthesize(&host, question.qtype(), reply)
+    }
+
+    /// Processes a raw DNS wire query and returns the wire response, or `None` if the
+    /// packet should be silently dropped (truncated `< 12`-byte garbage or `QR=1` response).
+    pub(super) async fn exchange(&self, req_bytes: &[u8]) -> Option<Vec<u8>> {
+        if let Some(resp) = self.try_exchange(req_bytes) {
             return Some(resp);
         }
+        let req = Message::from_octets(req_bytes).ok()?;
+        let hdr = req.header();
+        if hdr.qr() {
+            return None;
+        }
+        let question = req.first_question()?;
+        let reply = Reply {
+            id: hdr.id(),
+            rd: hdr.rd(),
+            cd: hdr.cd(),
+            has_edns: req.opt().is_some(),
+            question,
+        };
         Some(self.query_upstream(reply).await)
     }
 
@@ -342,7 +360,7 @@ impl<N: ToName + Copy> Reply<N> {
     fn finish(&self, mut add: AdditionalBuilder<Vec<u8>>) -> Vec<u8> {
         if self.has_edns {
             add.opt(|opt| {
-                opt.set_udp_payload_size(consts::EDNS_UDP_PAYLOAD_LEN);
+                opt.set_udp_payload_size(consts::DNS_EDNS_PAYLOAD_LEN);
                 Ok(())
             })
             .expect("push OPT");
@@ -451,7 +469,7 @@ mod tests {
     use super::*;
     use crate::net::bind_tcp;
 
-    fn make_test_engine(upstream: SocketAddr) -> (DnsEngine, Arc<FakeIpPool>) {
+    fn make_test_engine(upstream: SocketAddr) -> (Engine, Arc<FakeIpPool>) {
         let v4_cidr: Ipv4Cidr = "198.18.0.0/15".parse().unwrap();
         let v6_cidr: Ipv6Cidr = "fc00::/18".parse().unwrap();
         let mut rnd = [0u8; 4];
@@ -462,7 +480,7 @@ mod tests {
             u32::from_ne_bytes(rnd)
         ));
         let pool = Arc::new(FakeIpPool::new(v4_cidr, v6_cidr, &[], snap_path).unwrap());
-        let engine = DnsEngine::new(Arc::clone(&pool), Connector::direct(), upstream);
+        let engine = Engine::new(Arc::clone(&pool), Connector::direct(), upstream);
         (engine, pool)
     }
 
@@ -545,7 +563,7 @@ mod tests {
 
     #[test]
     fn domain_pattern_supports_single_label_mid_wildcard_and_svc_prefix() {
-        let rules = parse_patterns(consts::DEFAULT_ALWAYS_REAL_IP);
+        let rules = parse_patterns(consts::DNS_ALWAYS_REAL_IP);
 
         assert!(matches_any(&rules, "time.apple.com"));
         assert!(matches_any(&rules, "time-macos.apple.com"));
@@ -614,7 +632,7 @@ mod tests {
             );
             assert_eq!(
                 msg_a.opt().unwrap().udp_payload_size(),
-                consts::EDNS_UDP_PAYLOAD_LEN
+                consts::DNS_EDNS_PAYLOAD_LEN
             );
 
             let (ip1, ttl) = extract_first_a(&resp_a);
@@ -902,7 +920,7 @@ mod tests {
             });
             {
                 let servers = vec![refused_addr, upstream_addr];
-                let resolver = DnsEngine::build_resolver(&servers, &engine.connector);
+                let resolver = Engine::build_resolver(&servers, &engine.connector);
                 *engine.upstream.lock().unwrap() = (servers, resolver);
             }
             let resp_failover = engine

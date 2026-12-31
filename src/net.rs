@@ -57,8 +57,8 @@ impl Connector {
     /// Applies an `NWPathMonitor` transition, unconditionally bumping `generation` so sockets
     /// bound to stale local addresses on the same interface (e.g. `en0` Wi-Fi SSID switch or
     /// `pdp_ip0` cellular IP refresh) are rotated.
-    pub(crate) fn update_network(&self, index: Option<NonZeroU32>) {
-        let next_idx = index.map_or(0, NonZeroU32::get);
+    pub(crate) fn update_network(&self, ifindex: Option<NonZeroU32>) {
+        let next_idx = ifindex.map_or(0, NonZeroU32::get);
         let _ = self
             .0
             .try_update(Ordering::AcqRel, Ordering::Acquire, |raw| {
@@ -69,7 +69,7 @@ impl Connector {
 
     pub(crate) async fn connect_tcp(&self, target: SocketAddr) -> io::Result<TcpStream> {
         let target = canonical_addr(target);
-        let (Some(index), _) = self.snapshot() else {
+        let (Some(ifindex), _) = self.snapshot() else {
             return TcpStream::connect(target).await;
         };
         if target.ip().is_loopback() {
@@ -81,7 +81,7 @@ impl Connector {
             Type::STREAM,
             Some(Protocol::TCP),
         )?;
-        bind_device(&socket, index, target.is_ipv4())?;
+        bind_device(&socket, ifindex, target.is_ipv4())?;
         connect_bound_tcp(socket, target).await
     }
 
@@ -105,15 +105,15 @@ impl Connector {
     }
 
     fn bind_udp_for(&self, is_ipv4: bool, exempt_bind: bool) -> io::Result<(UdpSocket, u32)> {
-        let (index, generation) = self.snapshot();
+        let (ifindex, generation) = self.snapshot();
         let local = if is_ipv4 {
             SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0))
         } else {
             SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0))
         };
         let socket = Socket::new(Domain::for_address(local), Type::DGRAM, Some(Protocol::UDP))?;
-        if !exempt_bind && let Some(index) = index {
-            bind_device(&socket, index, is_ipv4)?;
+        if !exempt_bind && let Some(ifindex) = ifindex {
+            bind_device(&socket, ifindex, is_ipv4)?;
         }
         socket.set_nonblocking(true)?;
         socket.bind(&local.into())?;
@@ -138,11 +138,11 @@ pub(crate) fn canonical_addr(addr: SocketAddr) -> SocketAddr {
     SocketAddr::new(addr.ip().to_canonical(), addr.port())
 }
 
-fn bind_device(socket: &Socket, index: NonZeroU32, is_ipv4: bool) -> io::Result<()> {
+fn bind_device(socket: &Socket, ifindex: NonZeroU32, is_ipv4: bool) -> io::Result<()> {
     if is_ipv4 {
-        socket.bind_device_by_index_v4(Some(index))
+        socket.bind_device_by_index_v4(Some(ifindex))
     } else {
-        socket.bind_device_by_index_v6(Some(index))
+        socket.bind_device_by_index_v6(Some(ifindex))
     }
 }
 

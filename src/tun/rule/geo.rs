@@ -121,10 +121,10 @@ pub(super) mod tests {
 
     use super::*;
 
-    pub(in crate::tun::rule) struct TempDir(pub PathBuf);
+    pub(in crate::tun::rule) struct TempDir(pub(in crate::tun::rule) PathBuf);
 
     impl TempDir {
-        pub fn new(prefix: &str) -> Self {
+        pub(in crate::tun::rule) fn new(prefix: &str) -> Self {
             static SEQ: AtomicU64 = AtomicU64::new(0);
             let id = SEQ.fetch_add(1, Ordering::Relaxed);
             let path = std::env::temp_dir().join(format!(

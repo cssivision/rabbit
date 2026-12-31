@@ -17,7 +17,7 @@ fn new_resolver() -> Resolver {
     Resolver::from_conf(conf)
 }
 
-pub async fn resolve(host: &str) -> io::Result<IpAddr> {
+pub(crate) async fn resolve(host: &str) -> io::Result<IpAddr> {
     if let Ok(addr) = IpAddr::from_str(host) {
         return Ok(addr);
     }

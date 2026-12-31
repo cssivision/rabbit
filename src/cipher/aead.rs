@@ -5,7 +5,7 @@ use chacha20::{ChaCha20Legacy, R20, hchacha};
 use chacha20poly1305::aead::{AeadInOut, KeyInit, Nonce, Tag, inout::InOutBuf};
 use cipher::{array::Array, consts::U8};
 
-use super::{CipherCore, Direction, Method, derive_blake3_subkey, hkdf_sha1};
+use super::{Core, Direction, Method, derive_blake3_subkey, hkdf_sha1};
 use crate::consts;
 
 /// Stateless explicit-nonce AEAD cipher shared by both stream chunks and UDP datagrams.
@@ -174,12 +174,7 @@ fn xchacha_key_nonce(key: &[u8; 32], nonce: &[u8]) -> io::Result<(LessSafeKey, R
     ))
 }
 
-pub(super) fn build(
-    method: Method,
-    key: &[u8],
-    seed: &[u8],
-    dir: Direction,
-) -> Box<dyn CipherCore> {
+pub(super) fn build(method: Method, key: &[u8], seed: &[u8], dir: Direction) -> Box<dyn Core> {
     let cipher = if method.is_aead2022() {
         AeadCipher::new_blake3_subkey(method, key, seed).expect("invalid 2022 AEAD key")
     } else {
@@ -194,7 +189,7 @@ pub(super) fn build(
     })
 }
 
-/// Stateful auto-incrementing AEAD wrapper implementing `CipherCore` for all AEAD methods.
+/// Stateful auto-incrementing AEAD wrapper implementing `Core` for all AEAD methods.
 struct StatefulAead {
     cipher: AeadCipher,
     nonce: [u8; 24],
@@ -202,7 +197,7 @@ struct StatefulAead {
     dir: Direction,
 }
 
-impl CipherCore for StatefulAead {
+impl Core for StatefulAead {
     fn apply(&mut self, data: &mut [u8]) -> io::Result<()> {
         let nonce = &self.nonce[..self.nonce_len];
         match self.dir {

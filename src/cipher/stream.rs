@@ -5,19 +5,19 @@ use camellia::{Camellia128, Camellia192, Camellia256};
 use cipher::{BlockCipherEncrypt, KeyInit, KeyIvInit, StreamCipher};
 use ctr::Ctr128BE;
 
-use super::{CipherCore, Direction, Method};
+use super::{Core, Direction, Method};
 
 struct CfbEncryptor<C: BlockCipherEncrypt>(cfb_mode::BufEncryptor<C>);
 struct CfbDecryptor<C: BlockCipherEncrypt>(cfb_mode::BufDecryptor<C>);
 
-impl<C: BlockCipherEncrypt + Send + Sync> CipherCore for CfbEncryptor<C> {
+impl<C: BlockCipherEncrypt + Send + Sync> Core for CfbEncryptor<C> {
     fn apply(&mut self, data: &mut [u8]) -> io::Result<()> {
         self.0.encrypt(data);
         Ok(())
     }
 }
 
-impl<C: BlockCipherEncrypt + Send + Sync> CipherCore for CfbDecryptor<C> {
+impl<C: BlockCipherEncrypt + Send + Sync> Core for CfbDecryptor<C> {
     fn apply(&mut self, data: &mut [u8]) -> io::Result<()> {
         self.0.decrypt(data);
         Ok(())
@@ -26,14 +26,14 @@ impl<C: BlockCipherEncrypt + Send + Sync> CipherCore for CfbDecryptor<C> {
 
 struct KeystreamCipher<S>(S);
 
-impl<S: StreamCipher + Send + Sync> CipherCore for KeystreamCipher<S> {
+impl<S: StreamCipher + Send + Sync> Core for KeystreamCipher<S> {
     fn apply(&mut self, data: &mut [u8]) -> io::Result<()> {
         self.0.apply_keystream(data);
         Ok(())
     }
 }
 
-pub(super) fn build(method: Method, key: &[u8], iv: &[u8], dir: Direction) -> Box<dyn CipherCore> {
+pub(super) fn build(method: Method, key: &[u8], iv: &[u8], dir: Direction) -> Box<dyn Core> {
     match method {
         Method::Aes128Cfb => new_cfb::<Aes128>(key, iv, dir),
         Method::Aes192Cfb => new_cfb::<Aes192>(key, iv, dir),
@@ -51,7 +51,7 @@ pub(super) fn build(method: Method, key: &[u8], iv: &[u8], dir: Direction) -> Bo
     }
 }
 
-fn new_cfb<C>(key: &[u8], iv: &[u8], dir: Direction) -> Box<dyn CipherCore>
+fn new_cfb<C>(key: &[u8], iv: &[u8], dir: Direction) -> Box<dyn Core>
 where
     C: BlockCipherEncrypt + KeyInit + Send + Sync + 'static,
 {
@@ -67,7 +67,7 @@ where
     }
 }
 
-fn new_stream<S>(key: &[u8], iv: &[u8]) -> Box<dyn CipherCore>
+fn new_stream<S>(key: &[u8], iv: &[u8]) -> Box<dyn Core>
 where
     S: KeyIvInit + StreamCipher + Send + Sync + 'static,
 {

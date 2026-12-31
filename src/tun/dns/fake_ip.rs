@@ -1,8 +1,10 @@
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, BufWriter, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use smoltcp::wire::{Ipv4Cidr, Ipv6Cidr};
@@ -20,6 +22,7 @@ pub(in crate::tun) struct FakeIpPool {
     reserved: Box<[Ipv4Addr]>,
     max_entries: usize,
     snapshot: SnapshotFile,
+    evict_epoch: AtomicU64,
     inner: Mutex<PoolInner>,
 }
 
@@ -45,7 +48,7 @@ impl FakeIpPool {
         extra_reserved: &[IpAddr],
         snapshot_path: impl Into<PathBuf>,
     ) -> io::Result<Self> {
-        if consts::RESERVED_IPV4_CIDRS
+        if consts::FAKE_IP_RESERVED_IPV4_CIDRS
             .iter()
             .any(|res| ipv4_cidr.contains_subnet(res) || res.contains_subnet(&ipv4_cidr))
         {
@@ -54,7 +57,7 @@ impl FakeIpPool {
                 format!("Fake-IPv4 CIDR {ipv4_cidr} overlaps reserved address space"),
             ));
         }
-        if consts::RESERVED_IPV6_CIDRS
+        if consts::FAKE_IP_RESERVED_IPV6_CIDRS
             .iter()
             .any(|res| ipv6_cidr.contains_subnet(res) || res.contains_subnet(&ipv6_cidr))
         {
@@ -91,6 +94,7 @@ impl FakeIpPool {
             reserved: Box::new([]),
             max_entries: 0,
             snapshot: SnapshotFile::new(snapshot_path),
+            evict_epoch: AtomicU64::new(0),
             inner: Mutex::new(PoolInner::new(v4_net)),
         };
 
@@ -124,7 +128,7 @@ impl FakeIpPool {
         }
 
         pool.reserved = reserved.into_boxed_slice();
-        pool.max_entries = usable.min(consts::MAX_FAKE_IP_ENTRIES as u64) as usize;
+        pool.max_entries = usable.min(consts::FAKE_IP_MAX_ENTRIES as u64) as usize;
         pool.load_snapshot()?;
         Ok(pool)
     }
@@ -142,6 +146,10 @@ impl FakeIpPool {
         Ipv6Cidr::new(addr, self.ipv6_cidr.prefix_len())
     }
 
+    pub(in crate::tun) fn evict_epoch(&self) -> u64 {
+        self.evict_epoch.load(Ordering::Relaxed)
+    }
+
     pub(in crate::tun) fn contains(&self, ip: impl Into<IpAddr>) -> bool {
         match ip.into().to_canonical() {
             IpAddr::V4(v4) => self.ipv4_cidr.contains_addr(&v4),
@@ -155,13 +163,13 @@ impl FakeIpPool {
         let mut guard = self.inner.lock().unwrap();
         let inner = &mut *guard;
 
-        if let Some(&idx) = inner.by_domain.get(norm.as_str()) {
+        if let Some(&idx) = inner.by_domain.get(norm.as_ref()) {
             let entry = &mut inner.entries[idx];
             entry.used = true;
             return Some(entry.ip);
         }
 
-        let domain: Arc<str> = Arc::from(norm);
+        let domain: Arc<str> = Arc::from(norm.as_ref());
 
         if inner.entries.len() < self.max_entries
             && let Some(fresh_ip) = self.next_unallocated_ip(inner)
@@ -189,6 +197,7 @@ impl FakeIpPool {
         inner.by_domain.remove(&old_domain);
         inner.by_domain.insert(domain, victim_idx);
         inner.dirty = true;
+        self.evict_epoch.fetch_add(1, Ordering::Relaxed);
         Some(inner.entries[victim_idx].ip)
     }
 
@@ -283,12 +292,12 @@ impl FakeIpPool {
             };
             if inner.entries.len() >= *max_entries
                 || inner.by_ip.contains_key(&ip)
-                || inner.by_domain.contains_key(norm.as_str())
+                || inner.by_domain.contains_key(norm.as_ref())
             {
                 inner.dirty = true;
                 return;
             }
-            inner.insert(ip, Arc::from(norm));
+            inner.insert(ip, Arc::from(norm.as_ref()));
         })
     }
 
@@ -442,7 +451,7 @@ impl SnapshotFile {
     }
 }
 
-fn normalize_domain(domain: &str) -> Option<String> {
+fn normalize_domain(domain: &str) -> Option<Cow<'_, str>> {
     let s = domain.strip_suffix('.').unwrap_or(domain);
     if s.is_empty() || s.len() > 253 || s.parse::<Ipv4Addr>().is_ok() {
         return None;
@@ -456,7 +465,11 @@ fn normalize_domain(domain: &str) -> Option<String> {
             return None;
         }
     }
-    Some(s.to_ascii_lowercase())
+    if s.bytes().any(|b| b.is_ascii_uppercase()) {
+        Some(Cow::Owned(s.to_ascii_lowercase()))
+    } else {
+        Some(Cow::Borrowed(s))
+    }
 }
 
 #[cfg(test)]
@@ -601,12 +614,15 @@ mod tests {
         assert_eq!(cold1_v4, Ipv4Addr::new(198, 18, 0, 5));
         assert_eq!(warm_v4, Ipv4Addr::new(198, 18, 0, 6));
 
+        assert_eq!(pool.evict_epoch(), 0);
+
         // Reset `hot`'s `used` bit via full wrap, then refresh `hot` ONLY via IPv6 `lookup(hot_v6)`
         // to prove IPv6 traffic protects the shared slot from CLOCK eviction.
         assert_eq!(pool.lookup(hot_v6).as_deref(), Some("hot.example"));
 
         let new1_v4 = pool.allocate_v4("new1.example").unwrap();
         assert_eq!(new1_v4, cold1_v4);
+        assert_eq!(pool.evict_epoch(), 1);
         assert_eq!(pool.peek(hot_v4).as_deref(), Some("hot.example"));
         assert_eq!(pool.peek(hot_v6).as_deref(), Some("hot.example"));
         assert_eq!(
@@ -644,6 +660,15 @@ mod tests {
 
     #[test]
     fn case_folding_trailing_dot_and_invalid_hosts() {
+        assert!(matches!(
+            normalize_domain("github.com."),
+            Some(Cow::Borrowed("github.com"))
+        ));
+        assert!(matches!(
+            normalize_domain("GitHub.COM."),
+            Some(Cow::Owned(ref s)) if s == "github.com"
+        ));
+
         let ipv4_cidr: Ipv4Cidr = "198.18.0.0/24".parse().unwrap();
         let pool = FakeIpPool::new(ipv4_cidr, default_v6(), &[], temp_snapshot_path()).unwrap();
 

@@ -12,8 +12,8 @@ use crate::consts;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(super) struct FlowKey {
-    pub src: SocketAddr,
-    pub dst: SocketAddr,
+    pub(super) src: SocketAddr,
+    pub(super) dst: SocketAddr,
 }
 
 pub(super) enum Packet<'a> {
@@ -30,10 +30,10 @@ impl<'a> Packet<'a> {
 
 #[derive(Clone, Copy)]
 pub(super) struct Datagram<'a> {
-    pub raw: &'a [u8],
-    pub src: SocketAddr,
-    pub dst: SocketAddr,
-    pub payload: &'a [u8],
+    pub(super) raw: &'a [u8],
+    pub(super) src: SocketAddr,
+    pub(super) dst: SocketAddr,
+    pub(super) payload: &'a [u8],
 }
 
 impl<'a> Datagram<'a> {
@@ -70,7 +70,7 @@ impl<'a> Datagram<'a> {
                     dst_addr: *d4.ip(),
                     next_header: IpProtocol::Udp,
                     payload_len: udp_len,
-                    hop_limit: consts::DEFAULT_HOP_LIMIT,
+                    hop_limit: consts::TUN_DEFAULT_HOP_LIMIT,
                 };
                 let total = ip_repr.buffer_len() + udp_len;
                 if total > usize::from(u16::MAX) {
@@ -100,7 +100,7 @@ impl<'a> Datagram<'a> {
                     dst_addr: *d6.ip(),
                     next_header: IpProtocol::Udp,
                     payload_len: udp_len,
-                    hop_limit: consts::DEFAULT_HOP_LIMIT,
+                    hop_limit: consts::TUN_DEFAULT_HOP_LIMIT,
                 };
                 let total = ip_repr.buffer_len() + udp_len;
                 out.clear();
@@ -211,7 +211,7 @@ fn try_encode_icmp_unreachable(orig_pkt: &[u8], out: &mut Vec<u8>) -> Option<()>
                 dst_addr: orig_repr.src_addr,
                 next_header: IpProtocol::Icmp,
                 payload_len: icmp_repr.buffer_len(),
-                hop_limit: consts::DEFAULT_HOP_LIMIT,
+                hop_limit: consts::TUN_DEFAULT_HOP_LIMIT,
             };
             out.clear();
             out.resize(outer_ip.buffer_len() + icmp_repr.buffer_len(), 0);
@@ -235,7 +235,7 @@ fn try_encode_icmp_unreachable(orig_pkt: &[u8], out: &mut Vec<u8>) -> Option<()>
                 dst_addr: orig_repr.src_addr,
                 next_header: IpProtocol::Icmpv6,
                 payload_len: icmp_repr.buffer_len(),
-                hop_limit: consts::DEFAULT_HOP_LIMIT,
+                hop_limit: consts::TUN_DEFAULT_HOP_LIMIT,
             };
             out.clear();
             out.resize(outer_ip.buffer_len() + icmp_repr.buffer_len(), 0);

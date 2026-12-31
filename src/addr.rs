@@ -36,7 +36,7 @@ impl Address {
         }
     }
 
-    pub async fn resolve(&self) -> io::Result<SocketAddr> {
+    pub(crate) async fn resolve(&self) -> io::Result<SocketAddr> {
         match self {
             Self::Socket(addr) => Ok(*addr),
             Self::Domain(host, port) => {

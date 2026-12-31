@@ -9,19 +9,19 @@ use smoltcp::wire::{Ipv4Cidr, Ipv6Cidr};
 use crate::cipher::Method;
 use crate::consts;
 
-fn default_tun_mtu() -> u16 {
-    consts::DEFAULT_TUN_MTU
+fn default_mtu() -> u16 {
+    consts::TUN_DEFAULT_MTU
 }
 
-fn deserialize_tun_mtu<'de, D>(deserializer: D) -> Result<u16, D::Error>
+fn deserialize_mtu<'de, D>(deserializer: D) -> Result<u16, D::Error>
 where
     D: Deserializer<'de>,
 {
     let mtu = u16::deserialize(deserializer)?;
-    if mtu < consts::MIN_IPV6_MTU {
+    if mtu < consts::TUN_MIN_IPV6_MTU {
         return Err(de::Error::custom(format!(
             "tun.mtu ({mtu}) must be >= {} (IPv6 minimum link MTU)",
-            consts::MIN_IPV6_MTU,
+            consts::TUN_MIN_IPV6_MTU,
         )));
     }
     Ok(mtu)
@@ -69,11 +69,11 @@ pub enum Mode {
 }
 
 impl Mode {
-    pub const fn has_tcp(self) -> bool {
+    pub(crate) const fn has_tcp(self) -> bool {
         matches!(self, Self::TcpOnly | Self::TcpAndUdp)
     }
 
-    pub const fn has_udp(self) -> bool {
+    pub(crate) const fn has_udp(self) -> bool {
         matches!(self, Self::UdpOnly | Self::TcpAndUdp)
     }
 }
@@ -113,7 +113,7 @@ pub(crate) struct TunClient {
     #[serde(default)]
     pub(crate) mode: Mode,
     #[serde(default)]
-    pub(crate) tun: TunConfig,
+    pub(crate) tun: Tun,
 }
 
 impl TunClient {
@@ -128,12 +128,12 @@ impl TunClient {
         let mut cfg: Self =
             toml::from_str(&raw).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
         if mtu_override > 0 {
-            if mtu_override < consts::MIN_IPV6_MTU {
+            if mtu_override < consts::TUN_MIN_IPV6_MTU {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
                     format!(
                         "tun.mtu ({mtu_override}) must be >= {} (IPv6 minimum link MTU)",
-                        consts::MIN_IPV6_MTU,
+                        consts::TUN_MIN_IPV6_MTU,
                     ),
                 ));
             }
@@ -151,8 +151,8 @@ impl TunClient {
 /// Dual-stack TUN data-plane and routing configuration.
 #[derive(Deserialize, Debug, Clone)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct TunConfig {
-    #[serde(default = "default_tun_mtu", deserialize_with = "deserialize_tun_mtu")]
+pub(crate) struct Tun {
+    #[serde(default = "default_mtu", deserialize_with = "deserialize_mtu")]
     pub(crate) mtu: u16,
     #[serde(default = "default_ipv4_cidr", with = "cidr_serde")]
     pub(crate) ipv4_cidr: Ipv4Cidr,
@@ -172,10 +172,10 @@ pub(crate) struct TunConfig {
     pub(crate) base_dir: PathBuf,
 }
 
-impl Default for TunConfig {
+impl Default for Tun {
     fn default() -> Self {
         Self {
-            mtu: default_tun_mtu(),
+            mtu: default_mtu(),
             ipv4_cidr: default_ipv4_cidr(),
             ipv6_cidr: default_ipv6_cidr(),
             dns_upstream: default_dns_upstream(),
@@ -188,7 +188,7 @@ impl Default for TunConfig {
     }
 }
 
-impl TunConfig {
+impl Tun {
     pub(crate) fn resolve_paths(&mut self, base_dir: &Path) {
         self.base_dir = base_dir.to_path_buf();
         if self.fake_ip_snapshot.is_relative() {
@@ -239,7 +239,7 @@ mod tests {
     use std::fs;
     use std::path::{Path, PathBuf};
 
-    use super::{Config, Mode, TunClient, TunConfig};
+    use super::{Config, Mode, Tun, TunClient};
 
     fn parse_server_mode(extra: &str) -> Result<Mode, toml::de::Error> {
         let raw = format!(
@@ -286,8 +286,8 @@ mod tests {
         let raw = "geoip_db = \"rules/Country.mmdb\"\n\
                    asn_db = \"/etc/rabbit/ASN.mmdb\"\n\
                    rules = [\"RULE-SET,sets/direct.list,DIRECT\", \"FINAL,PROXY\"]\n";
-        let mut tun: TunConfig = toml::from_str(raw).unwrap();
-        let def = TunConfig::default();
+        let mut tun: Tun = toml::from_str(raw).unwrap();
+        let def = Tun::default();
         assert_eq!(tun.mtu, def.mtu);
         assert_eq!(tun.ipv4_cidr, def.ipv4_cidr);
         assert_eq!(tun.ipv6_cidr, def.ipv6_cidr);
@@ -305,9 +305,9 @@ mod tests {
         assert_eq!(tun.asn_db, Some(PathBuf::from("/etc/rabbit/ASN.mmdb")));
         assert_eq!(tun.rules[0], "RULE-SET,sets/direct.list,DIRECT");
 
-        assert!(toml::from_str::<TunConfig>("auto_route = true\n").is_err());
-        assert!(toml::from_str::<TunConfig>("ipv4_cidr = \"198.18.0.1\"\n").is_err());
-        assert!(toml::from_str::<TunConfig>("mtu = 1200\n").is_err());
+        assert!(toml::from_str::<Tun>("auto_route = true\n").is_err());
+        assert!(toml::from_str::<Tun>("ipv4_cidr = \"198.18.0.1\"\n").is_err());
+        assert!(toml::from_str::<Tun>("mtu = 1200\n").is_err());
     }
 
     #[test]

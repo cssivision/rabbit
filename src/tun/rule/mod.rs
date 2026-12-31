@@ -16,18 +16,18 @@ pub(super) use domain::has_domain_suffix;
 use geo::GeoDb;
 use parse::Stmt;
 
-use super::dns::DnsEngine;
+use super::dns;
 use crate::addr::Address;
-use crate::config::TunConfig;
+use crate::config;
 use crate::net::canonical_addr;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Proto {
+pub(super) enum Protocol {
     Tcp,
     Udp,
 }
 
-impl FromStr for Proto {
+impl FromStr for Protocol {
     type Err = io::Error;
 
     fn from_str(raw: &str) -> io::Result<Self> {
@@ -48,7 +48,7 @@ pub(super) enum Action {
     /// TCP: immediate `RST`; UDP: `ICMP Destination Port Unreachable`.
     Reject,
     /// Silent packet drop without any TCP/ICMP control reply.
-    RejectDrop,
+    Drop,
 }
 
 impl FromStr for Action {
@@ -59,22 +59,22 @@ impl FromStr for Action {
             "PROXY" => Ok(Self::Proxy),
             "DIRECT" => Ok(Self::Direct),
             "REJECT" | "REJECT-NO-DROP" => Ok(Self::Reject),
-            "REJECT-DROP" => Ok(Self::RejectDrop),
+            "REJECT-DROP" => Ok(Self::Drop),
             _ => Err(invalid_input(format!("unsupported action {raw:?}"))),
         }
     }
 }
 
 /// L3/L4 rule engine for TUN traffic routing.
-pub(super) struct RuleEngine {
+pub(super) struct Engine {
     rules: Box<[(Matcher, Action)]>,
     final_action: Action,
     dns_failed_fallback: bool,
     geo: GeoDb,
 }
 
-impl RuleEngine {
-    pub(super) fn new(tun: &TunConfig) -> io::Result<Self> {
+impl Engine {
+    pub(super) fn new(tun: &config::Tun) -> io::Result<Self> {
         let mut pre_rules = Vec::new();
         let mut normal_rules = Vec::new();
         let mut final_action = Action::Proxy;
@@ -103,7 +103,7 @@ impl RuleEngine {
                     action,
                     pre_matching,
                 } => {
-                    if pre_matching && matches!(action, Action::Reject | Action::RejectDrop) {
+                    if pre_matching && matches!(action, Action::Reject | Action::Drop) {
                         pre_rules.push((matcher, action));
                     } else {
                         normal_rules.push((matcher, action));
@@ -134,9 +134,9 @@ impl RuleEngine {
         })
     }
 
-    pub(super) fn match_sync(&self, proto: Proto, target: &Address) -> Option<Action> {
+    pub(super) fn match_sync(&self, proto: Protocol, target: &Address) -> Option<Action> {
         let (host, ip) = parse_target(target)?;
-        let ctx = MatchCtx {
+        let ctx = MatchContext {
             proto,
             port: target.port(),
             host: host.as_deref(),
@@ -155,11 +155,11 @@ impl RuleEngine {
 
     pub(super) async fn match_with_dns(
         &self,
-        proto: Proto,
+        proto: Protocol,
         target: &Address,
         prefer_v4: bool,
         ipv6_enabled: bool,
-        dns: &DnsEngine,
+        dns: &dns::Engine,
     ) -> Option<(Action, Option<IpAddr>)> {
         let (Some(host), None) = parse_target(target)? else {
             return None;
@@ -177,7 +177,7 @@ impl RuleEngine {
 
     fn finish_with_resolved<E: fmt::Display>(
         &self,
-        proto: Proto,
+        proto: Protocol,
         norm_host: &str,
         port: u16,
         prefer_v4: bool,
@@ -201,7 +201,7 @@ impl RuleEngine {
             }
         };
 
-        let ctx = MatchCtx {
+        let ctx = MatchContext {
             proto,
             port,
             host: Some(norm_host),
@@ -221,7 +221,7 @@ impl RuleEngine {
 }
 
 pub(super) async fn resolve_direct(
-    dns: &DnsEngine,
+    dns: &dns::Engine,
     target: &Address,
     chosen_ip: Option<IpAddr>,
     prefer_v4: bool,
@@ -269,7 +269,7 @@ enum Matcher {
         no_resolve: bool,
     },
     DstPort(RangeInclusive<u16>),
-    Protocol(Proto),
+    Protocol(Protocol),
     And(Box<[Matcher]>),
     Or(Box<[Matcher]>),
     Not(Box<Matcher>),
@@ -291,7 +291,7 @@ impl Matcher {
             }
     }
 
-    fn eval(&self, geo: &GeoDb, ctx: &MatchCtx<'_>) -> Verdict {
+    fn eval(&self, geo: &GeoDb, ctx: &MatchContext<'_>) -> Verdict {
         match self {
             Self::DomainExact(d) => Verdict::from_bool(ctx.host == Some(d.as_str())),
             Self::DomainSuffix(s) => {
@@ -365,15 +365,15 @@ impl Verdict {
     }
 }
 
-struct MatchCtx<'a> {
-    proto: Proto,
+struct MatchContext<'a> {
+    proto: Protocol,
     port: u16,
     host: Option<&'a str>,
     ip: Option<IpAddr>,
     resolved: Option<ResolvedIps>,
 }
 
-impl MatchCtx<'_> {
+impl MatchContext<'_> {
     fn eval_ip(
         &self,
         no_resolve: bool,
@@ -423,7 +423,7 @@ impl ResolvedIps {
     }
 }
 
-fn eval_any(subs: &[Matcher], geo: &GeoDb, ctx: &MatchCtx<'_>) -> Verdict {
+fn eval_any(subs: &[Matcher], geo: &GeoDb, ctx: &MatchContext<'_>) -> Verdict {
     let mut need_dns = false;
     for sub in subs {
         match sub.eval(geo, ctx) {
@@ -439,7 +439,7 @@ fn eval_any(subs: &[Matcher], geo: &GeoDb, ctx: &MatchCtx<'_>) -> Verdict {
     }
 }
 
-fn eval_all(subs: &[Matcher], geo: &GeoDb, ctx: &MatchCtx<'_>) -> Verdict {
+fn eval_all(subs: &[Matcher], geo: &GeoDb, ctx: &MatchContext<'_>) -> Verdict {
     let mut need_dns = false;
     let mut matched_ip = None;
     for sub in subs {
@@ -502,20 +502,20 @@ mod tests {
     use super::geo::tests::{TempDir, write_asn_db, write_country_db};
     use super::*;
 
-    fn build_engine(rules: &[&str], geoip_db: Option<&Path>, asn_db: Option<&Path>) -> RuleEngine {
-        RuleEngine::new(&TunConfig {
+    fn build_engine(rules: &[&str], geoip_db: Option<&Path>, asn_db: Option<&Path>) -> Engine {
+        Engine::new(&config::Tun {
             rules: rules.iter().map(|s| (*s).to_owned()).collect(),
             geoip_db: geoip_db.map(Path::to_path_buf),
             asn_db: asn_db.map(Path::to_path_buf),
-            ..TunConfig::default()
+            ..config::Tun::default()
         })
         .unwrap()
     }
 
     fn eval(
-        engine: &RuleEngine,
+        engine: &Engine,
         target: Address,
-        proto: Proto,
+        proto: Protocol,
         prefer_v4: bool,
         resolve: impl FnOnce(&str) -> io::Result<Vec<IpAddr>>,
     ) -> Option<(Action, Option<IpAddr>)> {
@@ -523,9 +523,9 @@ mod tests {
     }
 
     fn eval_with_v6(
-        engine: &RuleEngine,
+        engine: &Engine,
         target: Address,
-        proto: Proto,
+        proto: Protocol,
         prefer_v4: bool,
         ipv6_enabled: bool,
         resolve: impl FnOnce(&str) -> io::Result<Vec<IpAddr>>,
@@ -569,32 +569,32 @@ mod tests {
         let sync = |addr, proto| eval(&engine, addr, proto, true, |_| unreachable!());
 
         assert_eq!(
-            sync(dom("exact.example.com", 443), Proto::Udp),
+            sync(dom("exact.example.com", 443), Protocol::Udp),
             Some((Action::Reject, None))
         );
         assert_eq!(
-            sync(dom("EXACT.Example.Com.", 443), Proto::Tcp),
+            sync(dom("EXACT.Example.Com.", 443), Protocol::Tcp),
             Some((Action::Proxy, None))
         );
         assert_eq!(
-            sync(dom("a.suffix.org", 443), Proto::Tcp),
+            sync(dom("a.suffix.org", 443), Protocol::Tcp),
             Some((Action::Direct, None))
         );
         assert_eq!(
-            sync(dom("edge.img.cdn-a.example.net", 443), Proto::Tcp),
+            sync(dom("edge.img.cdn-a.example.net", 443), Protocol::Tcp),
             Some((Action::Proxy, None))
         );
         assert_eq!(
-            sync(dom("app.external.corp", 8042), Proto::Tcp),
+            sync(dom("app.external.corp", 8042), Protocol::Tcp),
             Some((Action::Proxy, None))
         );
         assert_eq!(
-            sync(dom("drop.example.com", 443), Proto::Tcp),
-            Some((Action::RejectDrop, None))
+            sync(dom("drop.example.com", 443), Protocol::Tcp),
+            Some((Action::Drop, None))
         );
 
         let mapped = Address::Socket(("::ffff:10.1.2.3".parse::<IpAddr>().unwrap(), 443).into());
-        assert_eq!(sync(mapped, Proto::Tcp), Some((Action::Direct, None)));
+        assert_eq!(sync(mapped, Protocol::Tcp), Some((Action::Direct, None)));
 
         let short_engine = build_engine(
             &[
@@ -609,7 +609,7 @@ mod tests {
         let out = eval(
             &short_engine,
             dom("lazy.example", 443),
-            Proto::Tcp,
+            Protocol::Tcp,
             true,
             |_| {
                 resolves.set(resolves.get() + 1);
@@ -620,9 +620,9 @@ mod tests {
         assert_eq!(resolves.get(), 0);
 
         assert!(
-            RuleEngine::new(&TunConfig {
+            Engine::new(&config::Tun {
                 rules: vec!["FINAL,PROXY".into(), "DOMAIN,a.com,DIRECT".into()],
-                ..TunConfig::default()
+                ..config::Tun::default()
             })
             .is_err()
         );
@@ -653,7 +653,7 @@ mod tests {
         );
         write_asn_db(&asn_db, &[("1.1.1.0".parse().unwrap(), 24, 13335)]);
 
-        let engine = RuleEngine::new(&TunConfig {
+        let engine = Engine::new(&config::Tun {
             rules: vec![
                 "DOMAIN-SET,domains.txt,DIRECT".into(),
                 "RULE-SET,mixed.list,DIRECT,no-resolve".into(),
@@ -665,7 +665,7 @@ mod tests {
             geoip_db: Some(country_db.clone()),
             asn_db: Some(asn_db),
             base_dir: tmp.0.clone(),
-            ..TunConfig::default()
+            ..config::Tun::default()
         })
         .unwrap();
 
@@ -674,7 +674,7 @@ mod tests {
             eval(
                 &engine,
                 dom("sub.suffix-set.org"),
-                Proto::Tcp,
+                Protocol::Tcp,
                 true,
                 |_| unreachable!()
             ),
@@ -684,14 +684,14 @@ mod tests {
             eval(
                 &engine,
                 dom("api.rs.net"),
-                Proto::Tcp,
+                Protocol::Tcp,
                 true,
                 |_| unreachable!()
             ),
             Some((Action::Direct, None))
         );
         assert_eq!(
-            eval(&engine, dom("dual.example"), Proto::Tcp, true, |_| Ok(
+            eval(&engine, dom("dual.example"), Protocol::Tcp, true, |_| Ok(
                 vec![
                     "8.8.8.8".parse().unwrap(),
                     "2001:db8:abcd::9".parse().unwrap(),
@@ -700,30 +700,39 @@ mod tests {
             Some((Action::Direct, Some("2001:db8:abcd::9".parse().unwrap())))
         );
         assert_eq!(
-            eval(&engine, dom("cn.example"), Proto::Tcp, false, |_| Ok(vec![
-                "223.5.5.5".parse().unwrap(),
-                "2400:3200::1".parse().unwrap(),
-            ])),
+            eval(&engine, dom("cn.example"), Protocol::Tcp, false, |_| Ok(
+                vec![
+                    "223.5.5.5".parse().unwrap(),
+                    "2400:3200::1".parse().unwrap(),
+                ]
+            )),
             Some((Action::Direct, Some("2400:3200::1".parse().unwrap())))
         );
         // Without IPv6 outbound, even `prefer_v4 == false` falls back to IPv4 for `DIRECT`.
         assert_eq!(
-            eval_with_v6(&engine, dom("cn.example"), Proto::Tcp, false, false, |_| {
-                Ok(vec![
-                    "223.5.5.5".parse().unwrap(),
-                    "2400:3200::1".parse().unwrap(),
-                ])
-            }),
+            eval_with_v6(
+                &engine,
+                dom("cn.example"),
+                Protocol::Tcp,
+                false,
+                false,
+                |_| {
+                    Ok(vec![
+                        "223.5.5.5".parse().unwrap(),
+                        "2400:3200::1".parse().unwrap(),
+                    ])
+                }
+            ),
             Some((Action::Direct, Some("223.5.5.5".parse().unwrap())))
         );
         assert_eq!(
-            eval(&engine, dom("cf.example"), Proto::Tcp, true, |_| Ok(vec![
-                "1.1.1.1".parse().unwrap()
-            ])),
+            eval(&engine, dom("cf.example"), Protocol::Tcp, true, |_| Ok(
+                vec!["1.1.1.1".parse().unwrap()]
+            )),
             Some((Action::Direct, Some("1.1.1.1".parse().unwrap())))
         );
         assert_eq!(
-            eval(&engine, dom("nx.example"), Proto::Tcp, true, |_| Err(
+            eval(&engine, dom("nx.example"), Protocol::Tcp, true, |_| Err(
                 io::Error::other("nx")
             )),
             None
@@ -735,7 +744,7 @@ mod tests {
             None,
         );
         assert_eq!(
-            eval(&fallback, dom("nx.example"), Proto::Tcp, true, |_| Err(
+            eval(&fallback, dom("nx.example"), Protocol::Tcp, true, |_| Err(
                 io::Error::other("nx")
             )),
             Some((Action::Proxy, None))

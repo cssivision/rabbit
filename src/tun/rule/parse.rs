@@ -125,7 +125,7 @@ fn parse_expr(kind: &str, val: &str, no_resolve: bool, depth: usize) -> io::Resu
 }
 
 fn parse_compound(kind: &str, val: &str, no_resolve: bool, depth: usize) -> io::Result<Matcher> {
-    if depth >= consts::MAX_RULE_COMPOUND_DEPTH {
+    if depth >= consts::RULE_MAX_COMPOUND_DEPTH {
         return Err(invalid_input("compound rule nesting exceeds limit"));
     }
     let subs: Vec<Matcher> = unwrap_paren_list(val)?

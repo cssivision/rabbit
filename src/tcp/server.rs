@@ -13,7 +13,7 @@ use crate::net::bind_tcp;
 
 pub(crate) async fn serve(local_addr: SocketAddr, key: Key) -> io::Result<()> {
     let listener = bind_tcp(local_addr)?;
-    log::info!("listening on {local_addr}");
+    log::info!("listening for TCP on {local_addr}");
     Relay::new(listener, key).run().await
 }
 
@@ -62,12 +62,12 @@ impl Relay {
 
     async fn serve_conn(
         key: Key,
-        mut client: TcpStream,
+        mut socket: TcpStream,
         salt_filter: Option<Arc<SaltFilter>>,
     ) -> io::Result<(u64, u64)> {
         let method = key.method();
-        let max_payload = method.max_payload_len();
-        let mut stream = CryptoStream::server(key, &mut client, salt_filter);
+        let max_payload_len = method.max_payload_len();
+        let mut stream = CryptoStream::server(key, &mut socket, salt_filter);
 
         let target = read_target_header(&mut stream, method.is_aead2022()).await?;
         log::debug!("proxy to address: {target}");
@@ -75,13 +75,10 @@ impl Relay {
         let addr = target.resolve().await?;
         log::debug!("resolved target {target} -> {addr}");
 
-        let mut upstream = timeout(consts::TCP_CONNECT_TIMEOUT, TcpStream::connect(addr))
-            .await
-            .map_err(|e| io::Error::other(format!("connect timeout: {e:?}")))?
-            .map_err(|e| io::Error::other(format!("connect fail: {e:?}")))?;
+        let mut upstream = timeout(consts::TCP_CONNECT_TIMEOUT, TcpStream::connect(addr)).await??;
         let _ = upstream.set_nodelay(true);
         log::debug!("connected to {addr}");
 
-        tunnel(&mut upstream, &mut stream, max_payload).await
+        tunnel(&mut stream, &mut upstream, max_payload_len).await
     }
 }

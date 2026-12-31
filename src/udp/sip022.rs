@@ -32,15 +32,15 @@ impl Header {
         }
     }
 
-    fn encode(self, buf: &mut Vec<u8>, addr: &Address, payload: &[u8]) {
-        buf.push(self.packet_type());
-        buf.extend_from_slice(&unix_secs().to_be_bytes());
+    fn encode(self, addr: &Address, payload: &[u8], dst: &mut Vec<u8>) {
+        dst.push(self.packet_type());
+        dst.extend_from_slice(&unix_secs().to_be_bytes());
         if let Self::Server(client_session_id) = self {
-            buf.extend_from_slice(&client_session_id.to_be_bytes());
+            dst.extend_from_slice(&client_session_id.to_be_bytes());
         }
-        buf.extend_from_slice(&0u16.to_be_bytes());
-        addr.encode(buf);
-        buf.extend_from_slice(payload);
+        dst.extend_from_slice(&0u16.to_be_bytes());
+        addr.encode(dst);
+        dst.extend_from_slice(payload);
     }
 
     fn decode(self, mut cursor: &[u8]) -> io::Result<(Address, &[u8])> {
@@ -83,7 +83,13 @@ enum Cipher {
     XChaCha(AeadCipher),
 }
 
-type Opened<'a> = (u64, u64, Address, &'a [u8], Option<AeadCipher>);
+struct Opened<'a> {
+    session_id: u64,
+    packet_id: u64,
+    addr: Address,
+    payload: &'a [u8],
+    subkey: Option<AeadCipher>,
+}
 
 impl Cipher {
     fn new(key: &Key) -> io::Result<Self> {
@@ -114,52 +120,6 @@ impl Cipher {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn seal(
-        &self,
-        session_id: u64,
-        packet_id: u64,
-        subkey: Option<&AeadCipher>,
-        header: Header,
-        addr: &Address,
-        payload: &[u8],
-        dst: &mut Vec<u8>,
-    ) -> io::Result<()> {
-        let body_len = header.fixed_len() + addr.encoded_len() + payload.len();
-        dst.clear();
-        match self {
-            Self::XChaCha(aead) => {
-                dst.reserve(consts::SIP022_CHACHA_NONCE_LEN + 16 + body_len + consts::AEAD_TAG_LEN);
-                dst.resize(consts::SIP022_CHACHA_NONCE_LEN, 0);
-                rand::fill(&mut dst[..consts::SIP022_CHACHA_NONCE_LEN]);
-                dst.extend_from_slice(&session_id.to_be_bytes());
-                dst.extend_from_slice(&packet_id.to_be_bytes());
-                header.encode(dst, addr, payload);
-                dst.resize(dst.len() + consts::AEAD_TAG_LEN, 0);
-
-                let (nonce, body) = dst.split_at_mut(consts::SIP022_CHACHA_NONCE_LEN);
-                aead.seal_in_place(nonce, body)
-            }
-            Self::AesGcm { header: block, .. } => {
-                dst.reserve(consts::SIP022_AES_HEADER_LEN + body_len + consts::AEAD_TAG_LEN);
-                let mut hdr = [0u8; consts::SIP022_AES_HEADER_LEN];
-                hdr[..8].copy_from_slice(&session_id.to_be_bytes());
-                hdr[8..].copy_from_slice(&packet_id.to_be_bytes());
-                let mut nonce = [0u8; 12];
-                nonce.copy_from_slice(&hdr[4..16]);
-                block.encrypt(&mut hdr);
-
-                dst.extend_from_slice(&hdr);
-                header.encode(dst, addr, payload);
-                dst.resize(dst.len() + consts::AEAD_TAG_LEN, 0);
-
-                subkey
-                    .expect("AES-GCM requires session subkey")
-                    .seal_in_place(&nonce, &mut dst[consts::SIP022_AES_HEADER_LEN..])
-            }
-        }
-    }
-
     fn open<'a, 'k>(
         &self,
         packet: &'a mut [u8],
@@ -185,7 +145,13 @@ impl Cipher {
                 let session_id = take_u64(&mut cursor)?;
                 let packet_id = take_u64(&mut cursor)?;
                 let (addr, payload) = header.decode(cursor)?;
-                Ok((session_id, packet_id, addr, payload, None))
+                Ok(Opened {
+                    session_id,
+                    packet_id,
+                    addr,
+                    payload,
+                    subkey: None,
+                })
             }
             Self::AesGcm {
                 key,
@@ -208,7 +174,7 @@ impl Cipher {
                 let mut nonce = [0u8; 12];
                 nonce.copy_from_slice(&block[4..16]);
 
-                let (plain_len, derived) = match cached(session_id) {
+                let (plain_len, subkey) = match cached(session_id) {
                     Some(subkey) => (subkey.open_in_place(&nonce, body)?, None),
                     None => {
                         let subkey = AeadCipher::new_blake3_subkey(
@@ -221,7 +187,13 @@ impl Cipher {
                     }
                 };
                 let (addr, payload) = header.decode(&body[..plain_len])?;
-                Ok((session_id, packet_id, addr, payload, derived))
+                Ok(Opened {
+                    session_id,
+                    packet_id,
+                    addr,
+                    payload,
+                    subkey,
+                })
             }
         }
     }
@@ -262,15 +234,40 @@ impl Sealer {
 
     pub(super) fn seal(&self, addr: &Address, payload: &[u8], dst: &mut Vec<u8>) -> io::Result<()> {
         let packet_id = self.next_packet_id.fetch_add(1, Ordering::Relaxed);
-        self.cipher.seal(
-            self.session_id,
-            packet_id,
-            self.subkey.as_ref(),
-            self.header,
-            addr,
-            payload,
-            dst,
-        )
+        let body_len = self.header.fixed_len() + addr.encoded_len() + payload.len();
+        dst.clear();
+        match &*self.cipher {
+            Cipher::XChaCha(aead) => {
+                dst.reserve(consts::SIP022_CHACHA_NONCE_LEN + 16 + body_len + consts::AEAD_TAG_LEN);
+                dst.resize(consts::SIP022_CHACHA_NONCE_LEN, 0);
+                rand::fill(&mut dst[..consts::SIP022_CHACHA_NONCE_LEN]);
+                dst.extend_from_slice(&self.session_id.to_be_bytes());
+                dst.extend_from_slice(&packet_id.to_be_bytes());
+                self.header.encode(addr, payload, dst);
+                dst.resize(dst.len() + consts::AEAD_TAG_LEN, 0);
+
+                let (nonce, body) = dst.split_at_mut(consts::SIP022_CHACHA_NONCE_LEN);
+                aead.seal_in_place(nonce, body)
+            }
+            Cipher::AesGcm { header: block, .. } => {
+                dst.reserve(consts::SIP022_AES_HEADER_LEN + body_len + consts::AEAD_TAG_LEN);
+                let mut hdr = [0u8; consts::SIP022_AES_HEADER_LEN];
+                hdr[..8].copy_from_slice(&self.session_id.to_be_bytes());
+                hdr[8..].copy_from_slice(&packet_id.to_be_bytes());
+                let mut nonce = [0u8; 12];
+                nonce.copy_from_slice(&hdr[4..16]);
+                block.encrypt(&mut hdr);
+
+                dst.extend_from_slice(&hdr);
+                self.header.encode(addr, payload, dst);
+                dst.resize(dst.len() + consts::AEAD_TAG_LEN, 0);
+
+                self.subkey
+                    .as_ref()
+                    .expect("AES-GCM requires session subkey")
+                    .seal_in_place(&nonce, &mut dst[consts::SIP022_AES_HEADER_LEN..])
+            }
+        }
     }
 }
 
@@ -308,29 +305,29 @@ impl Opener {
 
     pub(super) fn open<'a>(&mut self, packet: &'a mut [u8]) -> io::Result<(Address, &'a [u8])> {
         let header = Header::Server(self.client_session_id);
-        let (server_session_id, packet_id, source, payload, new_key) =
-            self.cipher
-                .open(packet, header, |id| self.cached_subkey(id))?;
+        let opened = self
+            .cipher
+            .open(packet, header, |id| self.cached_subkey(id))?;
 
         if let Some(cur) = self.current.as_deref_mut()
-            && cur.session_id == server_session_id
+            && cur.session_id == opened.session_id
         {
-            cur.window.validate(server_session_id, packet_id)?;
+            cur.window.validate(opened.session_id, opened.packet_id)?;
         } else if let Some(prev) = self.previous.as_deref_mut()
-            && prev.session_id == server_session_id
+            && prev.session_id == opened.session_id
         {
-            prev.window.validate(server_session_id, packet_id)?;
+            prev.window.validate(opened.session_id, opened.packet_id)?;
             std::mem::swap(&mut self.current, &mut self.previous);
         } else {
-            let window = PacketWindow::accept_first(server_session_id, packet_id)?;
+            let window = PacketWindow::accept_first(opened.session_id, opened.packet_id)?;
             self.previous = self.current.take();
             self.current = Some(Box::new(PeerSession {
-                session_id: server_session_id,
-                subkey: new_key,
+                session_id: opened.session_id,
+                subkey: opened.subkey,
                 window,
             }));
         }
-        Ok((source, payload))
+        Ok((opened.addr, opened.payload))
     }
 }
 
@@ -360,29 +357,28 @@ impl Server {
         packet: &'a mut [u8],
         now: Instant,
     ) -> io::Result<(Address, u64, &'a [u8])> {
-        let (session_id, packet_id, target, payload, new_key) =
-            self.cipher.open(packet, Header::Client, |id| {
-                self.sessions.get(&id).and_then(|s| s.inbound_key.as_ref())
-            })?;
+        let opened = self.cipher.open(packet, Header::Client, |id| {
+            self.sessions.get(&id).and_then(|s| s.inbound_key.as_ref())
+        })?;
 
-        match self.sessions.entry(session_id) {
+        match self.sessions.entry(opened.session_id) {
             Entry::Occupied(mut occupied) => {
                 let s = occupied.get_mut();
-                s.window.validate(session_id, packet_id)?;
+                s.window.validate(opened.session_id, opened.packet_id)?;
                 s.last_active = now;
             }
             Entry::Vacant(vacant) => {
-                let window = PacketWindow::accept_first(session_id, packet_id)?;
-                let sealer = Arc::new(Sealer::server(Arc::clone(&self.cipher), session_id)?);
+                let window = PacketWindow::accept_first(opened.session_id, opened.packet_id)?;
+                let sealer = Arc::new(Sealer::server(Arc::clone(&self.cipher), opened.session_id)?);
                 vacant.insert(Session {
-                    inbound_key: new_key,
+                    inbound_key: opened.subkey,
                     window,
                     last_active: now,
                     sealer,
                 });
             }
         }
-        Ok((target, session_id, payload))
+        Ok((opened.addr, opened.session_id, opened.payload))
     }
 
     pub(super) fn sealer(&self, client_session_id: u64) -> io::Result<Arc<Sealer>> {

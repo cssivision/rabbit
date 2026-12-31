@@ -21,7 +21,7 @@ use crate::addr::Address;
 use crate::consts;
 
 pub(super) async fn serve(socket: TcpStream, dialer: Dialer) -> io::Result<()> {
-    let proxy = HttpProxy { dialer };
+    let proxy = Proxy { dialer };
     let service = service_fn(|req| proxy.handle_request(req));
 
     let conn = http1::Builder::new()
@@ -37,11 +37,11 @@ pub(super) async fn serve(socket: TcpStream, dialer: Dialer) -> io::Result<()> {
         .map_err(io::Error::other)
 }
 
-struct HttpProxy {
+struct Proxy {
     dialer: Dialer,
 }
 
-impl HttpProxy {
+impl Proxy {
     async fn handle_request(
         &self,
         req: Request<Incoming>,
@@ -310,7 +310,7 @@ mod tests {
                     .unwrap();
                 let addr = target.resolve().await.unwrap();
                 let mut up = TcpStream::connect(addr).await.unwrap();
-                let _ = tunnel(&mut up, &mut stream, consts::COPY_BUF_SIZE).await;
+                let _ = tunnel(&mut stream, &mut up, consts::COPY_BUF_SIZE).await;
             });
 
             let origin = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))

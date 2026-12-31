@@ -109,7 +109,7 @@ impl StreamType {
         self,
         header: &[u8],
         seed_len: usize,
-        max_payload: usize,
+        max_payload_len: usize,
         local_seed: &[u8],
     ) -> io::Result<usize> {
         let Some((head, rest)) = header.split_first_chunk::<9>() else {
@@ -160,7 +160,7 @@ impl StreamType {
             ));
         };
         let size = u16::from_be_bytes(*size_bytes) as usize;
-        if (self == Self::Request && size == 0) || size > max_payload {
+        if (self == Self::Request && size == 0) || size > max_payload_len {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "invalid AEAD-2022 initial payload size",
@@ -400,7 +400,7 @@ enum FrameState {
 struct AeadDecoder {
     tag_len: usize,
     seed_len: usize,
-    max_payload: usize,
+    max_payload_len: usize,
     state: FrameState,
     buf: Vec<u8>,
     filled: usize,
@@ -413,7 +413,7 @@ impl AeadDecoder {
     fn new(
         tag_len: usize,
         seed_len: usize,
-        max_payload: usize,
+        max_payload_len: usize,
         aead2022_header: Option<StreamType>,
     ) -> Self {
         let state = match aead2022_header {
@@ -423,9 +423,9 @@ impl AeadDecoder {
         Self {
             tag_len,
             seed_len,
-            max_payload,
+            max_payload_len,
             state,
-            buf: Vec::with_capacity(consts::STREAM_INITIAL_BUF_CAP),
+            buf: Vec::with_capacity(consts::TCP_STREAM_BUF_CAP),
             filled: 0,
             pos: 0,
             cap: 0,
@@ -509,7 +509,7 @@ impl AeadDecoder {
                     let size = stream_type.decode_header(
                         &self.buf[..header_size - self.tag_len],
                         self.seed_len,
-                        self.max_payload,
+                        self.max_payload_len,
                         local_seed,
                     )?;
                     if stream_type == StreamType::Request
@@ -534,7 +534,7 @@ impl AeadDecoder {
                     self.filled = 0;
                     dec.open_in_place(&mut self.buf[..length_size])?;
                     let size = u16::from_be_bytes([self.buf[0], self.buf[1]]) as usize;
-                    if size == 0 || size > self.max_payload {
+                    if size == 0 || size > self.max_payload_len {
                         return Poll::Ready(Err(io::Error::new(
                             io::ErrorKind::InvalidData,
                             "invalid AEAD payload size",
@@ -582,7 +582,7 @@ struct Writer {
     started: bool,
     buf: BytesMut,
     pos: usize,
-    max_payload: usize,
+    max_payload_len: usize,
     encoder: Encoder,
 }
 
@@ -605,9 +605,9 @@ impl Writer {
         Self {
             enc: key.encryptor(),
             started: false,
-            buf: BytesMut::with_capacity(consts::STREAM_INITIAL_BUF_CAP),
+            buf: BytesMut::with_capacity(consts::TCP_STREAM_BUF_CAP),
             pos: 0,
-            max_payload: method.max_payload_len(),
+            max_payload_len: method.max_payload_len(),
             encoder,
         }
     }
@@ -702,7 +702,7 @@ impl Writer {
         S: AsyncWrite + Unpin + ?Sized,
     {
         ready!(self.poll_drain(cx, stream))?;
-        let chunk = &src[..src.len().min(self.max_payload)];
+        let chunk = &src[..src.len().min(self.max_payload_len)];
         if chunk.is_empty() {
             return Poll::Ready(Ok(0));
         }

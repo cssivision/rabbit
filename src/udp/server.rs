@@ -11,6 +11,7 @@ use awak::Task;
 use awak::net::UdpSocket;
 use awak::time::{Interval, interval_at};
 use bytes::Bytes;
+use futures_util::future::join_all;
 
 use super::{AtomicInstant, Codec, Sealer, is_transient_recv_error, with_bufs};
 use crate::addr::Address;
@@ -26,8 +27,8 @@ enum SessionKey {
 
 pub(crate) async fn serve(local_addr: SocketAddr, key: Key) -> io::Result<()> {
     let socket = bind_udp(local_addr)?;
-    log::info!("listening udp on {local_addr}");
-    Relay::new(socket, key)?.await
+    log::info!("listening for UDP on {local_addr}");
+    Relay::new(socket, key)?.run().await
 }
 
 type ResolveFuture = Pin<Box<dyn Future<Output = io::Result<SocketAddr>> + Send>>;
@@ -44,7 +45,7 @@ fn dual_stack_addr(target: SocketAddr) -> SocketAddr {
 }
 
 /// Per-client Full-Cone NAT session owning a single unconnected upstream UDP socket and reply task.
-/// Dropping `Session` cancels `_reply_task` automatically when the spawned task handle is dropped.
+/// Dropping `Session` cancels `reply_task` automatically when the spawned task handle is dropped.
 struct Session {
     upstream: Arc<UdpSocket>,
     peer: Arc<Mutex<SocketAddr>>,
@@ -53,7 +54,7 @@ struct Session {
     pending: VecDeque<(Address, Bytes)>,
     resolving: Option<ResolveFuture>,
     last_active: AtomicInstant,
-    _reply_task: Task<()>,
+    reply_task: Task<()>,
 }
 
 /// Per-session bounded host-to-IP pinning table with LRU eviction.
@@ -126,11 +127,11 @@ impl Session {
             upstream,
             peer: shared_peer,
             last_peer: peer,
-            resolved: HostCache::new(consts::MAX_SESSION_RESOLVED_HOSTS),
+            resolved: HostCache::new(consts::UDP_MAX_RESOLVED_HOSTS),
             pending: VecDeque::new(),
             resolving: None,
             last_active,
-            _reply_task: reply_task,
+            reply_task,
         })
     }
 
@@ -194,7 +195,7 @@ impl Session {
         payload: &[u8],
     ) -> Poll<io::Result<()>> {
         if self.poll_flush(cx).is_pending() {
-            if self.pending.len() >= consts::MAX_PENDING_PACKETS {
+            if self.pending.len() >= consts::UDP_MAX_PENDING_PACKETS {
                 log::debug!("UDP server send queue full, dropping packet to {target}");
             } else {
                 self.pending
@@ -248,7 +249,7 @@ impl Reply {
             let mut touched = false;
             for _ in 0..consts::MAX_BATCH_PACKETS {
                 let (n, remote) = match self.upstream.poll_recv_from(cx, recv) {
-                    Poll::Ready(Ok((n, remote))) if n <= consts::MAX_UDP_PAYLOAD_LEN => (n, remote),
+                    Poll::Ready(Ok((n, remote))) if n <= consts::UDP_MAX_PAYLOAD_LEN => (n, remote),
                     Poll::Ready(Ok(_)) => continue,
                     Poll::Ready(Err(e)) if is_transient_recv_error(&e) => {
                         log::debug!("UDP upstream recv: {e}");
@@ -285,59 +286,38 @@ impl Reply {
     }
 }
 
-/// Poll-driven Full-Cone UDP relay reusing one upstream socket per client session.
-struct Relay {
-    socket: Arc<UdpSocket>,
+/// Bounded Full-Cone NAT session table managing upstream sockets, stalled queues, and LRU eviction.
+struct SessionTable {
+    downstream: Arc<UdpSocket>,
     codec: Codec,
     sessions: HashMap<SessionKey, Session>,
     stalled: HashSet<SessionKey>,
-    recv_buf: Vec<u8>,
-    ticks: Interval,
 }
 
-impl Relay {
-    fn new(socket: UdpSocket, key: Key) -> io::Result<Self> {
-        Ok(Self {
-            socket: Arc::new(socket),
-            codec: Codec::new(key)?,
+impl SessionTable {
+    fn new(downstream: Arc<UdpSocket>, codec: Codec) -> Self {
+        Self {
+            downstream,
+            codec,
             sessions: HashMap::new(),
             stalled: HashSet::new(),
-            recv_buf: vec![0; consts::RECV_BUF_SIZE],
-            ticks: interval_at(
-                Instant::now() + consts::CHECK_INTERVAL,
-                consts::CHECK_INTERVAL,
-            ),
-        })
-    }
-
-    fn poll_recv(&mut self, cx: &mut Context) -> Poll<io::Result<()>> {
-        for _ in 0..consts::MAX_BATCH_PACKETS {
-            let pkt = ready!(self.socket.poll_recv_from(cx, &mut self.recv_buf))?;
-            if let Err(e) = self.send_to(cx, pkt) {
-                log::debug!("UDP packet from {} dropped: {e}", pkt.1);
-            }
         }
-        cx.waker().wake_by_ref();
-        Poll::Ready(Ok(()))
     }
 
-    fn send_to(&mut self, cx: &mut Context, (n, peer): (usize, SocketAddr)) -> io::Result<()> {
-        let Self {
-            socket,
-            codec,
-            sessions,
-            stalled,
-            recv_buf,
-            ..
-        } = self;
-        let now = Instant::now();
-        let (target, session_id, payload) = codec.open(&mut recv_buf[..n], now)?;
+    fn send_to(
+        &mut self,
+        cx: &mut Context,
+        peer: SocketAddr,
+        packet: &mut [u8],
+        now: Instant,
+    ) -> io::Result<()> {
+        let (target, session_id, payload) = self.codec.open(packet, now)?;
 
-        let key = match codec {
+        let key = match self.codec {
             Codec::Legacy(_) => SessionKey::Legacy(peer),
             Codec::Sip022(_) => SessionKey::Sip022(session_id),
         };
-        let poll_res = if let Some(session) = sessions.get_mut(&key) {
+        let poll_res = if let Some(session) = self.sessions.get_mut(&key) {
             if matches!(key, SessionKey::Sip022(_)) && session.last_peer != peer {
                 session.last_peer = peer;
                 *session.peer.lock().unwrap() = peer;
@@ -345,20 +325,20 @@ impl Relay {
             session.last_active.update(now);
             session.poll_send_to(cx, target, payload)
         } else {
-            let sealer = codec.sealer(session_id)?;
-            if sessions.len() >= consts::MAX_UDP_SESSIONS {
-                evict_lru(sessions, stalled);
+            let sealer = self.codec.sealer(session_id)?;
+            if self.sessions.len() >= consts::UDP_MAX_SESSIONS {
+                self.evict_lru();
             }
-            let mut session = Session::bind(sealer, socket, peer, now)?;
+            let mut session = Session::bind(sealer, &self.downstream, peer, now)?;
             let res = session.poll_send_to(cx, target, payload);
-            sessions.insert(key, session);
+            self.sessions.insert(key, session);
             res
         };
 
         match poll_res {
             Poll::Ready(res) => res,
             Poll::Pending => {
-                stalled.insert(key);
+                self.stalled.insert(key);
                 Ok(())
             }
         }
@@ -383,33 +363,83 @@ impl Relay {
         }
         self.codec.sweep(now, idle);
     }
-}
 
-fn evict_lru(sessions: &mut HashMap<SessionKey, Session>, stalled: &mut HashSet<SessionKey>) {
-    if let Some(victim) = sessions
-        .iter()
-        .min_by_key(|(_, s)| s.last_active.get())
-        .map(|(&key, _)| key)
-    {
-        sessions.remove(&victim);
-        stalled.remove(&victim);
+    fn evict_lru(&mut self) {
+        if let Some(victim) = self
+            .sessions
+            .iter()
+            .min_by_key(|(_, s)| s.last_active.get())
+            .map(|(&key, _)| key)
+        {
+            self.sessions.remove(&victim);
+            self.stalled.remove(&victim);
+        }
+    }
+
+    async fn shutdown(&mut self) {
+        self.stalled.clear();
+        let tasks: Vec<_> = self.sessions.drain().map(|(_, s)| s.reply_task).collect();
+        join_all(tasks.into_iter().map(Task::cancel)).await;
     }
 }
 
-impl Future for Relay {
-    type Output = io::Result<()>;
+/// Poll-driven Full-Cone UDP relay reusing one upstream socket per client session.
+struct Relay {
+    sessions: SessionTable,
+    recv_buf: Vec<u8>,
+    ticks: Interval,
+}
 
-    fn poll(self: Pin<&mut Self>, cx: &mut Context) -> Poll<Self::Output> {
-        let this = self.get_mut();
+impl Relay {
+    fn new(socket: UdpSocket, key: Key) -> io::Result<Self> {
+        let downstream = Arc::new(socket);
+        let codec = Codec::new(key)?;
+        Ok(Self {
+            sessions: SessionTable::new(downstream, codec),
+            recv_buf: vec![0; consts::RECV_BUF_SIZE],
+            ticks: interval_at(
+                Instant::now() + consts::CHECK_INTERVAL,
+                consts::CHECK_INTERVAL,
+            ),
+        })
+    }
 
-        this.flush_stalled(cx);
-        let _ = this.poll_recv(cx)?;
+    async fn run(mut self) -> io::Result<()> {
+        let res = poll_fn(|cx| self.poll_step(cx)).await;
+        self.sessions.shutdown().await;
+        res
+    }
 
-        while this.ticks.poll_tick(cx).is_ready() {
-            this.sweep(Instant::now(), consts::UDP_IDLE_TIMEOUT);
+    fn poll_step(&mut self, cx: &mut Context) -> Poll<io::Result<()>> {
+        self.sessions.flush_stalled(cx);
+        let _ = self.poll_recv(cx)?;
+
+        while self.ticks.poll_tick(cx).is_ready() {
+            self.sessions
+                .sweep(Instant::now(), consts::UDP_IDLE_TIMEOUT);
         }
 
         Poll::Pending
+    }
+
+    fn poll_recv(&mut self, cx: &mut Context) -> Poll<io::Result<()>> {
+        let mut batch_now = None;
+        for _ in 0..consts::MAX_BATCH_PACKETS {
+            let (n, peer) = ready!(
+                self.sessions
+                    .downstream
+                    .poll_recv_from(cx, &mut self.recv_buf)
+            )?;
+            let now = *batch_now.get_or_insert_with(Instant::now);
+            if let Err(e) = self
+                .sessions
+                .send_to(cx, peer, &mut self.recv_buf[..n], now)
+            {
+                log::debug!("UDP packet from {peer} dropped: {e}");
+            }
+        }
+        cx.waker().wake_by_ref();
+        Poll::Ready(Ok(()))
     }
 }
 
@@ -441,27 +471,27 @@ mod tests {
             let active_key = SessionKey::Legacy(active_peer);
 
             let stale = Session::bind(
-                relay.codec.sealer(0).unwrap(),
-                &relay.socket,
+                relay.sessions.codec.sealer(0).unwrap(),
+                &relay.sessions.downstream,
                 stale_peer,
                 t0,
             )
             .unwrap();
             let active = Session::bind(
-                relay.codec.sealer(0).unwrap(),
-                &relay.socket,
+                relay.sessions.codec.sealer(0).unwrap(),
+                &relay.sessions.downstream,
                 active_peer,
                 t1,
             )
             .unwrap();
 
-            relay.sessions.insert(stale_key, stale);
-            relay.sessions.insert(active_key, active);
-            relay.sweep(t1, Duration::from_secs(5));
+            relay.sessions.sessions.insert(stale_key, stale);
+            relay.sessions.sessions.insert(active_key, active);
+            relay.sessions.sweep(t1, Duration::from_secs(5));
 
-            assert!(!relay.sessions.contains_key(&stale_key));
-            assert!(relay.sessions.contains_key(&active_key));
-            assert_eq!(relay.sessions.len(), 1);
+            assert!(!relay.sessions.sessions.contains_key(&stale_key));
+            assert!(relay.sessions.sessions.contains_key(&active_key));
+            assert_eq!(relay.sessions.sessions.len(), 1);
         });
     }
 
@@ -476,7 +506,7 @@ mod tests {
 
             let key = Key::new(Method::Aes128Gcm, "password").unwrap();
             let relay = Relay::new(server_sock, key.clone()).unwrap();
-            let relay_task = awak::spawn(relay);
+            let relay_task = awak::spawn(relay.run());
 
             let expected: HashSet<&[u8]> = [b"pkt-1".as_slice(), b"pkt-2", b"pkt-3"]
                 .into_iter()
@@ -526,7 +556,7 @@ mod tests {
             let key = Key::new(Method::Blake3Aes128Gcm, PSK16).unwrap();
             let (sealer, mut opener) = sip022::client_pair(&key).unwrap();
             let relay = Relay::new(server_sock, key).unwrap();
-            let relay_task = awak::spawn(relay);
+            let relay_task = awak::spawn(relay.run());
 
             // Send to two distinct targets from the same client; both must observe the same NAT port.
             let mut wire = Vec::new();
@@ -574,7 +604,7 @@ mod tests {
             let key = Key::new(Method::Blake3Aes128Gcm, PSK16).unwrap();
             let (sealer, mut opener) = sip022::client_pair(&key).unwrap();
             let relay = Relay::new(server_sock, key).unwrap();
-            let relay_task = awak::spawn(relay);
+            let relay_task = awak::spawn(relay.run());
 
             let target_addr = Address::Socket(target_addr);
             let mut pkt_a = Vec::new();
@@ -649,35 +679,35 @@ mod tests {
 
             let session_key = SessionKey::Legacy(client_addr);
             let mut session = Session::bind(
-                relay.codec.sealer(0).unwrap(),
-                &relay.socket,
+                relay.sessions.codec.sealer(0).unwrap(),
+                &relay.sessions.downstream,
                 client_addr,
                 Instant::now(),
             )
             .unwrap();
-            for seq in 0..consts::MAX_PENDING_PACKETS as u16 {
+            for seq in 0..consts::UDP_MAX_PENDING_PACKETS as u16 {
                 session.pending.push_back((
                     Address::Socket(target_addr),
                     Bytes::copy_from_slice(&seq.to_be_bytes()),
                 ));
             }
-            relay.sessions.insert(session_key, session);
-            relay.stalled.insert(session_key);
+            relay.sessions.sessions.insert(session_key, session);
+            relay.sessions.stalled.insert(session_key);
 
-            let relay_task = awak::spawn(relay);
+            let relay_task = awak::spawn(relay.run());
 
             let mut wire = Vec::new();
             legacy::seal(
                 &key,
                 &Address::Socket(target_addr),
-                &(consts::MAX_PENDING_PACKETS as u16).to_be_bytes(),
+                &(consts::UDP_MAX_PENDING_PACKETS as u16).to_be_bytes(),
                 &mut wire,
             )
             .unwrap();
             client.send_to(&wire, server_addr).await.unwrap();
 
             let mut buf = [0u8; 64];
-            for expected in 0..=consts::MAX_PENDING_PACKETS as u16 {
+            for expected in 0..=consts::UDP_MAX_PENDING_PACKETS as u16 {
                 let (n, _) = timeout(Duration::from_secs(1), target.recv_from(&mut buf))
                     .await
                     .unwrap()
@@ -742,8 +772,8 @@ mod tests {
             let domain = Address::Domain("127.0.0.1".to_owned(), target_addr.port());
             let session_key = SessionKey::Legacy(client_addr);
             let mut session = Session::bind(
-                relay.codec.sealer(0).unwrap(),
-                &relay.socket,
+                relay.sessions.codec.sealer(0).unwrap(),
+                &relay.sessions.downstream,
                 client_addr,
                 Instant::now(),
             )
@@ -752,13 +782,13 @@ mod tests {
             session
                 .pending
                 .push_back((domain.clone(), Bytes::copy_from_slice(&0u16.to_be_bytes())));
-            relay.sessions.insert(session_key, session);
-            relay.stalled.insert(session_key);
+            relay.sessions.sessions.insert(session_key, session);
+            relay.sessions.stalled.insert(session_key);
 
-            let relay_task = awak::spawn(relay);
+            let relay_task = awak::spawn(relay.run());
 
             let mut wire = Vec::new();
-            for seq in 1..=(consts::MAX_PENDING_PACKETS as u16 + 5) {
+            for seq in 1..=(consts::UDP_MAX_PENDING_PACKETS as u16 + 5) {
                 legacy::seal(&key, &domain, &seq.to_be_bytes(), &mut wire).unwrap();
                 client.send_to(&wire, server_addr).await.unwrap();
             }
@@ -773,7 +803,7 @@ mod tests {
             gate.complete(Ok(target_addr));
 
             let mut nat_peer = None;
-            for expected in 0..consts::MAX_PENDING_PACKETS as u16 {
+            for expected in 0..consts::UDP_MAX_PENDING_PACKETS as u16 {
                 let (n, peer) = timeout(Duration::from_secs(1), target.recv_from(&mut buf))
                     .await
                     .unwrap()
@@ -811,8 +841,8 @@ mod tests {
             let dead_domain = Address::Domain("dead.test".to_owned(), target_addr.port());
             let session_key = SessionKey::Legacy(client_addr);
             let mut session = Session::bind(
-                relay.codec.sealer(0).unwrap(),
-                &relay.socket,
+                relay.sessions.codec.sealer(0).unwrap(),
+                &relay.sessions.downstream,
                 client_addr,
                 Instant::now(),
             )
@@ -821,10 +851,10 @@ mod tests {
             session
                 .pending
                 .push_back((dead_domain.clone(), Bytes::from_static(b"bad-1")));
-            relay.sessions.insert(session_key, session);
-            relay.stalled.insert(session_key);
+            relay.sessions.sessions.insert(session_key, session);
+            relay.sessions.stalled.insert(session_key);
 
-            let relay_task = awak::spawn(relay);
+            let relay_task = awak::spawn(relay.run());
 
             let mut wire = Vec::new();
             for bad in [b"bad-2".as_slice(), b"bad-3"] {
@@ -879,8 +909,8 @@ mod tests {
             let first = Address::Domain("pinned.invalid".to_owned(), target_addr.port());
             let session_key = SessionKey::Legacy(client_addr);
             let mut session = Session::bind(
-                relay.codec.sealer(0).unwrap(),
-                &relay.socket,
+                relay.sessions.codec.sealer(0).unwrap(),
+                &relay.sessions.downstream,
                 client_addr,
                 Instant::now(),
             )
@@ -889,10 +919,10 @@ mod tests {
             session
                 .pending
                 .push_back((first.clone(), Bytes::from_static(b"pkt-0")));
-            relay.sessions.insert(session_key, session);
-            relay.stalled.insert(session_key);
+            relay.sessions.sessions.insert(session_key, session);
+            relay.sessions.stalled.insert(session_key);
 
-            let relay_task = awak::spawn(relay);
+            let relay_task = awak::spawn(relay.run());
             gate.complete(Ok(target_addr));
 
             let mut buf = [0u8; 32];
@@ -955,26 +985,36 @@ mod tests {
             sealer_1.seal(&target, b"1", &mut pkt1).unwrap();
             sealer_2.seal(&target, b"2", &mut pkt2).unwrap();
 
-            let (_, sid1, _) = relay.codec.open(&mut pkt1.clone(), t0).unwrap();
-            let (_, sid2, _) = relay.codec.open(&mut pkt2, t1).unwrap();
+            let (_, sid1, _) = relay.sessions.codec.open(&mut pkt1.clone(), t0).unwrap();
+            let (_, sid2, _) = relay.sessions.codec.open(&mut pkt2, t1).unwrap();
             let key1 = SessionKey::Sip022(sid1);
             let key2 = SessionKey::Sip022(sid2);
             let peer = SocketAddr::from((Ipv4Addr::LOCALHOST, 30_000));
 
-            let s1 =
-                Session::bind(relay.codec.sealer(sid1).unwrap(), &relay.socket, peer, t0).unwrap();
-            let s2 =
-                Session::bind(relay.codec.sealer(sid2).unwrap(), &relay.socket, peer, t1).unwrap();
-            relay.sessions.insert(key1, s1);
-            relay.sessions.insert(key2, s2);
-            relay.stalled.insert(key1);
+            let s1 = Session::bind(
+                relay.sessions.codec.sealer(sid1).unwrap(),
+                &relay.sessions.downstream,
+                peer,
+                t0,
+            )
+            .unwrap();
+            let s2 = Session::bind(
+                relay.sessions.codec.sealer(sid2).unwrap(),
+                &relay.sessions.downstream,
+                peer,
+                t1,
+            )
+            .unwrap();
+            relay.sessions.sessions.insert(key1, s1);
+            relay.sessions.sessions.insert(key2, s2);
+            relay.sessions.stalled.insert(key1);
 
-            evict_lru(&mut relay.sessions, &mut relay.stalled);
-            assert!(!relay.sessions.contains_key(&key1));
-            assert!(!relay.stalled.contains(&key1));
-            assert!(relay.sessions.contains_key(&key2));
+            relay.sessions.evict_lru();
+            assert!(!relay.sessions.sessions.contains_key(&key1));
+            assert!(!relay.sessions.stalled.contains(&key1));
+            assert!(relay.sessions.sessions.contains_key(&key2));
             // Replay window in `sip022::Server` must still reject `pkt1`.
-            assert!(relay.codec.open(&mut pkt1, t1).is_err());
+            assert!(relay.sessions.codec.open(&mut pkt1, t1).is_err());
         });
     }
 }

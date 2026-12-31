@@ -210,7 +210,7 @@ fn resolve_tun_workers(workers: u16) -> usize {
     if workers > 0 {
         usize::from(workers)
     } else {
-        thread::available_parallelism().map_or(1, |n| n.get().min(consts::DEFAULT_TUN_WORKERS))
+        thread::available_parallelism().map_or(1, |n| n.get().min(consts::TUN_DEFAULT_WORKERS))
     }
 }
 
@@ -487,7 +487,7 @@ mod tests {
         assert!(unsafe { rabbit_tun_start(&cli_opts) }.is_null());
         assert!(last_error_string().unwrap().contains("local_addr"));
 
-        // 5. Sub-1280 MTU override must be rejected consistently with `TunConfig`.
+        // 5. Sub-1280 MTU override must be rejected consistently with `config::Tun`.
         let valid_path = dir.join("valid.toml");
         fs::write(
             &valid_path,
@@ -536,7 +536,7 @@ mod tests {
         assert_eq!(resolve_tun_workers(1), 1);
         assert_eq!(resolve_tun_workers(6), 6);
         let default_n = resolve_tun_workers(0);
-        assert!((1..=consts::DEFAULT_TUN_WORKERS).contains(&default_n));
+        assert!((1..=consts::TUN_DEFAULT_WORKERS).contains(&default_n));
     }
 
     #[test]

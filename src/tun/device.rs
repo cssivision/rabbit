@@ -6,8 +6,8 @@ use awak::io::Async;
 use cfg_if::cfg_if;
 
 const AF_HEADER_LEN: usize = 4;
-const AF_HDR_IPV4: [u8; AF_HEADER_LEN] = (libc::AF_INET as u32).to_be_bytes();
-const AF_HDR_IPV6: [u8; AF_HEADER_LEN] = (libc::AF_INET6 as u32).to_be_bytes();
+const AF_HEADER_IPV4: [u8; AF_HEADER_LEN] = (libc::AF_INET as u32).to_be_bytes();
+const AF_HEADER_IPV6: [u8; AF_HEADER_LEN] = (libc::AF_INET6 as u32).to_be_bytes();
 
 /// Concrete dual-stack Unix TUN device backed by `awak::io::Async<OwnedFd>`.
 ///
@@ -22,7 +22,7 @@ pub(super) struct Device {
 }
 
 impl Device {
-    pub(super) fn from_owned_fd(fd: OwnedFd, mtu: u16, af_header: bool) -> io::Result<Self> {
+    pub(super) fn new(fd: OwnedFd, mtu: u16, af_header: bool) -> io::Result<Self> {
         validate_dgram_socket(fd.as_raw_fd())?;
         Ok(Self {
             io: Async::new(fd)?,
@@ -126,8 +126,8 @@ impl Device {
 
     fn try_send(&self, pkt: &[u8]) -> io::Result<()> {
         let af = match pkt.first().map(|b| b >> 4) {
-            Some(4) => &AF_HDR_IPV4,
-            Some(6) => &AF_HDR_IPV6,
+            Some(4) => &AF_HEADER_IPV4,
+            Some(6) => &AF_HEADER_IPV6,
             _ => {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
@@ -258,7 +258,7 @@ impl Device {
             let _ = s.set_recv_buffer_size(buf_size);
             let _ = s.set_send_buffer_size(buf_size);
         }
-        let dev = Self::from_owned_fd(OwnedFd::from(a), mtu, false)?;
+        let dev = Self::new(OwnedFd::from(a), mtu, false)?;
         let peer = Async::new(OwnedFd::from(b))?;
         Ok((dev, peer))
     }
@@ -314,7 +314,7 @@ mod tests {
     #[test]
     fn af_header_scatter_gather_and_invalid_frame_filtering() {
         let (a, b) = UnixDatagram::pair().unwrap();
-        let dev = Device::from_owned_fd(OwnedFd::from(a), 1500, true).unwrap();
+        let dev = Device::new(OwnedFd::from(a), 1500, true).unwrap();
 
         // 1. Outbound IPv4 and IPv6 packets prepend 4-byte BE AF header without mutating payload.
         let mut v4_pkt = [0u8; 20];
@@ -346,21 +346,21 @@ mod tests {
         // 2. Short, header-only, unknown-AF, and AF/version-mismatched frames are skipped in-loop.
         b.send(&[]).unwrap();
         b.send(&[0x00, 0x02]).unwrap();
-        b.send(&AF_HDR_IPV4).unwrap();
+        b.send(&AF_HEADER_IPV4).unwrap();
 
         let mut unknown_af = Vec::from(99u32.to_be_bytes());
         unknown_af.extend_from_slice(&v4_pkt);
         b.send(&unknown_af).unwrap();
 
-        let mut af4_with_v6 = Vec::from(AF_HDR_IPV4);
+        let mut af4_with_v6 = Vec::from(AF_HEADER_IPV4);
         af4_with_v6.extend_from_slice(&v6_pkt);
         b.send(&af4_with_v6).unwrap();
 
-        let mut af6_with_v4 = Vec::from(AF_HDR_IPV6);
+        let mut af6_with_v4 = Vec::from(AF_HEADER_IPV6);
         af6_with_v4.extend_from_slice(&v4_pkt);
         b.send(&af6_with_v4).unwrap();
 
-        let mut valid_v4 = Vec::from(AF_HDR_IPV4);
+        let mut valid_v4 = Vec::from(AF_HEADER_IPV4);
         valid_v4.extend_from_slice(&v4_pkt);
         b.send(&valid_v4).unwrap();
 
@@ -374,13 +374,11 @@ mod tests {
     fn rejects_non_dgram_fd_and_survives_empty_and_transient_errors() {
         // 1. Stream sockets and pipes must be rejected synchronously at construction.
         let (s1, _s2) = UnixStream::pair().unwrap();
-        let err = Device::from_owned_fd(OwnedFd::from(s1), 1500, false)
-            .err()
-            .unwrap();
+        let err = Device::new(OwnedFd::from(s1), 1500, false).err().unwrap();
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
 
         let (pipe_rx, _pipe_tx) = io::pipe().unwrap();
-        let err = Device::from_owned_fd(OwnedFd::from(pipe_rx), 1500, false)
+        let err = Device::new(OwnedFd::from(pipe_rx), 1500, false)
             .err()
             .unwrap();
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput);

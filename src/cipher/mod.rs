@@ -22,7 +22,7 @@ pub(super) enum Direction {
     Open,
 }
 
-pub(crate) trait CipherCore: Send + Sync {
+pub(super) trait Core: Send + Sync {
     fn apply(&mut self, data: &mut [u8]) -> io::Result<()>;
 }
 
@@ -73,7 +73,7 @@ pub enum Method {
 }
 
 impl Method {
-    pub fn is_aead(self) -> bool {
+    pub(crate) fn is_aead(self) -> bool {
         matches!(
             self,
             Self::Aes128Gcm
@@ -88,14 +88,14 @@ impl Method {
         )
     }
 
-    pub fn is_aead2022(self) -> bool {
+    pub(crate) fn is_aead2022(self) -> bool {
         matches!(
             self,
             Self::Blake3Aes128Gcm | Self::Blake3Aes256Gcm | Self::Blake3ChaCha20Poly1305
         )
     }
 
-    pub fn key_len(self) -> usize {
+    pub(crate) fn key_len(self) -> usize {
         match self {
             Self::Aes128Cfb
             | Self::Camellia128Cfb
@@ -118,7 +118,7 @@ impl Method {
         }
     }
 
-    pub fn seed_len(self) -> usize {
+    pub(crate) fn seed_len(self) -> usize {
         match self {
             Self::ChaCha20 | Self::Salsa20 => 8,
             Self::ChaCha20Ietf => 12,
@@ -143,7 +143,7 @@ impl Method {
         }
     }
 
-    pub fn tag_len(self) -> usize {
+    pub(crate) fn tag_len(self) -> usize {
         if self.is_aead() {
             consts::AEAD_TAG_LEN
         } else {
@@ -151,7 +151,7 @@ impl Method {
         }
     }
 
-    pub fn max_payload_len(self) -> usize {
+    pub(crate) fn max_payload_len(self) -> usize {
         if self.is_aead2022() {
             0xffff
         } else if self.is_aead() {
@@ -164,13 +164,13 @@ impl Method {
 
 /// Immutable, cheaply cloneable cipher key validated at startup.
 #[derive(Clone, Debug)]
-pub struct Key {
+pub(crate) struct Key {
     method: Method,
     bytes: Arc<[u8]>,
 }
 
 impl Key {
-    pub fn new(method: Method, password: &str) -> io::Result<Self> {
+    pub(crate) fn new(method: Method, password: &str) -> io::Result<Self> {
         let key_len = method.key_len();
         let raw = if method.is_aead2022() {
             let psk = base64::prelude::BASE64_STANDARD
@@ -193,11 +193,11 @@ impl Key {
         })
     }
 
-    pub fn method(&self) -> Method {
+    pub(crate) fn method(&self) -> Method {
         self.method
     }
 
-    pub fn as_bytes(&self) -> &[u8] {
+    pub(crate) fn as_bytes(&self) -> &[u8] {
         &self.bytes
     }
 
@@ -217,7 +217,7 @@ impl Key {
         }
     }
 
-    fn build_core(&self, seed: &[u8], dir: Direction) -> Box<dyn CipherCore> {
+    fn build_core(&self, seed: &[u8], dir: Direction) -> Box<dyn Core> {
         let key = self.as_bytes();
         if self.method.is_aead() {
             aead::build(self.method, key, seed, dir)
@@ -230,7 +230,7 @@ impl Key {
 /// Unidirectional session encryptor paired with its randomly generated seed.
 pub(crate) struct Encryptor {
     seed: Box<[u8]>,
-    core: Box<dyn CipherCore>,
+    core: Box<dyn Core>,
 }
 
 impl Encryptor {
@@ -245,7 +245,7 @@ impl Encryptor {
 
 /// Unidirectional session decryptor initialized from a peer's wire seed.
 pub(crate) struct Decryptor {
-    core: Box<dyn CipherCore>,
+    core: Box<dyn Core>,
 }
 
 impl Decryptor {

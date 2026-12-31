@@ -16,12 +16,12 @@ enum Command {
 }
 
 pub(super) async fn serve(
-    mut socket: TcpStream,
+    mut stream: TcpStream,
     dialer: Dialer,
     udp_addr: Option<SocketAddr>,
 ) -> io::Result<()> {
     let udp_addr = udp_addr.map(|addr| match addr {
-        SocketAddr::V6(v6) if v6.ip().is_unspecified() => match socket.local_addr() {
+        SocketAddr::V6(v6) if v6.ip().is_unspecified() => match stream.local_addr() {
             Ok(local) if local.ip().to_canonical().is_ipv4() => {
                 SocketAddr::from((Ipv4Addr::UNSPECIFIED, v6.port()))
             }
@@ -30,27 +30,27 @@ pub(super) async fn serve(
         _ => addr,
     });
 
-    match handshake(&mut socket, udp_addr).await? {
+    match handshake(&mut stream, udp_addr).await? {
         Command::Connect(target) => {
             log::debug!("socks5 proxy to {}", target);
             let mut upstream = dialer.connect(&target).await?;
-            tunnel(&mut socket, &mut upstream, dialer.max_payload_len()).await?;
+            tunnel(&mut stream, &mut upstream, dialer.max_payload_len()).await?;
             Ok(())
         }
         Command::UdpAssociate => {
             log::debug!("socks5 udp associate bound to {:?}", udp_addr);
-            hold_until_eof(&mut socket).await
+            hold_until_eof(&mut stream).await
         }
     }
 }
 
-async fn handshake<S>(conn: &mut S, local_udp: Option<SocketAddr>) -> io::Result<Command>
+async fn handshake<S>(stream: &mut S, udp_addr: Option<SocketAddr>) -> io::Result<Command>
 where
     S: AsyncRead + AsyncWrite + Unpin + ?Sized,
 {
     timeout(consts::SOCKS5_HANDSHAKE_TIMEOUT, async move {
         let mut greeting = [0u8; 2];
-        conn.read_exact(&mut greeting).await?;
+        stream.read_exact(&mut greeting).await?;
         if greeting[0] != consts::SOCKS5_VERSION {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -59,12 +59,13 @@ where
         }
 
         let mut methods = vec![0u8; greeting[1] as usize];
-        conn.read_exact(&mut methods).await?;
-        conn.write_all(&[consts::SOCKS5_VERSION, consts::SOCKS5_AUTH_NONE])
+        stream.read_exact(&mut methods).await?;
+        stream
+            .write_all(&[consts::SOCKS5_VERSION, consts::SOCKS5_AUTH_NONE])
             .await?;
 
         let mut req_head = [0u8; 3];
-        conn.read_exact(&mut req_head).await?;
+        stream.read_exact(&mut req_head).await?;
         if req_head[0] != consts::SOCKS5_VERSION {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -72,7 +73,7 @@ where
             ));
         }
 
-        let (raw_addr, target) = Address::read(conn).await?;
+        let (raw_addr, target) = Address::read(stream).await?;
 
         match req_head[1] {
             consts::SOCKS5_CMD_CONNECT => {
@@ -83,13 +84,13 @@ where
                     0x00,
                 ]);
                 resp.extend_from_slice(&raw_addr);
-                conn.write_all(&resp).await?;
-                conn.flush().await?;
+                stream.write_all(&resp).await?;
+                stream.flush().await?;
                 Ok(Command::Connect(target))
             }
             consts::SOCKS5_CMD_UDP_ASSOCIATE => {
-                let Some(bind_addr) = local_udp else {
-                    write_error_reply(conn, consts::SOCKS5_REPLY_CMD_NOT_SUPPORTED).await?;
+                let Some(bind_addr) = udp_addr else {
+                    write_error_reply(stream, consts::SOCKS5_REPLY_CMD_NOT_SUPPORTED).await?;
                     return Err(io::Error::new(
                         io::ErrorKind::Unsupported,
                         "socks5 UDP associate is not enabled on this listener",
@@ -103,12 +104,12 @@ where
                     0x00,
                 ]);
                 bnd.encode(&mut resp);
-                conn.write_all(&resp).await?;
-                conn.flush().await?;
+                stream.write_all(&resp).await?;
+                stream.flush().await?;
                 Ok(Command::UdpAssociate)
             }
             cmd => {
-                write_error_reply(conn, consts::SOCKS5_REPLY_CMD_NOT_SUPPORTED).await?;
+                write_error_reply(stream, consts::SOCKS5_REPLY_CMD_NOT_SUPPORTED).await?;
                 Err(io::Error::new(
                     io::ErrorKind::Unsupported,
                     format!("unsupported socks5 command {cmd:#x}"),
@@ -119,22 +120,23 @@ where
     .await?
 }
 
-async fn write_error_reply<S>(conn: &mut S, rep: u8) -> io::Result<()>
+async fn write_error_reply<S>(stream: &mut S, rep: u8) -> io::Result<()>
 where
     S: AsyncWrite + Unpin + ?Sized,
 {
-    conn.write_all(&[consts::SOCKS5_VERSION, rep, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+    stream
+        .write_all(&[consts::SOCKS5_VERSION, rep, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
         .await?;
-    conn.flush().await
+    stream.flush().await
 }
 
-async fn hold_until_eof<S>(conn: &mut S) -> io::Result<()>
+async fn hold_until_eof<S>(stream: &mut S) -> io::Result<()>
 where
     S: AsyncRead + Unpin + ?Sized,
 {
     let mut buf = [0u8; 64];
     loop {
-        if conn.read(&mut buf).await? == 0 {
+        if stream.read(&mut buf).await? == 0 {
             return Ok(());
         }
     }

@@ -1,17 +1,22 @@
-use std::net::SocketAddr;
+use std::io;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
-use super::dns::{DnsEngine, FakeIpPool};
+use smoltcp::wire::Ipv6Cidr;
+
+use super::dns::{self, FakeIpPool};
 use super::packet::FlowKey;
-use super::rule::{Action, Proto, RuleEngine, resolve_direct};
+use super::rule::{self, Action, Protocol, resolve_direct};
 use crate::addr::Address;
-use crate::net::canonical_addr;
+use crate::config;
+use crate::consts;
+use crate::net::{Connector, canonical_addr};
 
 #[derive(Clone, PartialEq, Eq)]
 pub(super) struct Target {
-    pub addr: Address,
-    pub fake_dst: Option<SocketAddr>,
+    pub(super) addr: Address,
+    pub(super) fake_dst: Option<SocketAddr>,
 }
 
 #[derive(Clone)]
@@ -32,7 +37,7 @@ pub(super) enum RoutePlan {
 }
 
 pub(super) struct PendingRoute {
-    proto: Proto,
+    proto: Protocol,
     pub(super) target: Target,
     sync_action: Option<Action>,
     prefer_v4: bool,
@@ -41,37 +46,108 @@ pub(super) struct PendingRoute {
 /// Pure L3/L4 routing policy, Fake-IP reverse lookup, and `:53` DNS engine shared by TCP and UDP.
 pub(super) struct Router {
     pool: Arc<FakeIpPool>,
-    dns: Arc<DnsEngine>,
-    rules: RuleEngine,
+    dns: Arc<dns::Engine>,
+    rules: rule::Engine,
+    v4_broadcast: Option<Ipv4Addr>,
     has_tcp_proxy: bool,
     has_udp_proxy: bool,
     ipv6_enabled: AtomicBool,
+    snapshot_ticks: AtomicU32,
 }
 
 impl Router {
     pub(super) fn new(
-        pool: Arc<FakeIpPool>,
-        dns: Arc<DnsEngine>,
-        rules: RuleEngine,
+        cfg: &config::Tun,
+        reserved_ips: &[IpAddr],
+        connector: Connector,
         has_tcp_proxy: bool,
         has_udp_proxy: bool,
-    ) -> Self {
-        Self {
+    ) -> io::Result<Self> {
+        let pool = Arc::new(FakeIpPool::new(
+            cfg.ipv4_cidr,
+            cfg.ipv6_cidr,
+            reserved_ips,
+            &cfg.fake_ip_snapshot,
+        )?);
+        let rules = rule::Engine::new(cfg)?;
+        let dns = Arc::new(dns::Engine::new(
+            Arc::clone(&pool),
+            connector,
+            cfg.dns_upstream,
+        ));
+        Ok(Self::from_parts(
             pool,
             dns,
             rules,
             has_tcp_proxy,
             has_udp_proxy,
+        ))
+    }
+
+    pub(super) fn from_parts(
+        pool: Arc<FakeIpPool>,
+        dns: Arc<dns::Engine>,
+        rules: rule::Engine,
+        has_tcp_proxy: bool,
+        has_udp_proxy: bool,
+    ) -> Self {
+        let v4_broadcast = pool.ipv4_cidr().broadcast();
+        Self {
+            pool,
+            dns,
+            rules,
+            v4_broadcast,
+            has_tcp_proxy,
+            has_udp_proxy,
             ipv6_enabled: AtomicBool::new(true),
+            snapshot_ticks: AtomicU32::new(0),
         }
     }
 
-    pub(super) fn set_ipv6_enabled(&self, enabled: bool) {
-        self.ipv6_enabled.store(enabled, Ordering::Relaxed);
+    pub(super) fn update_network(&self, dns_upstreams: &[IpAddr], ipv6_enabled: bool) {
+        self.ipv6_enabled.store(ipv6_enabled, Ordering::Relaxed);
+        self.dns.set_upstreams(dns_upstreams, ipv6_enabled);
     }
 
     pub(super) fn ipv6_enabled(&self) -> bool {
         self.ipv6_enabled.load(Ordering::Relaxed)
+    }
+
+    pub(super) fn evict_epoch(&self) -> u64 {
+        self.pool.evict_epoch()
+    }
+
+    pub(super) fn tun_addrs(&self) -> (Ipv4Addr, Ipv6Cidr) {
+        (self.pool.tun_ipv4_addr(), self.pool.tun_ipv6_cidr())
+    }
+
+    pub(super) fn v4_broadcast(&self) -> Option<Ipv4Addr> {
+        self.v4_broadcast
+    }
+
+    pub(super) fn sweep(&self) {
+        let next = self
+            .snapshot_ticks
+            .fetch_add(1, Ordering::Relaxed)
+            .wrapping_add(1);
+        if next.is_multiple_of(consts::FAKE_IP_FLUSH_TICKS) {
+            self.save_snapshot();
+        }
+    }
+
+    pub(super) fn save_snapshot(&self) {
+        if let Err(e) = self.pool.save_snapshot() {
+            log::warn!("failed to flush Fake-IP snapshot: {e}");
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn pool(&self) -> &Arc<FakeIpPool> {
+        &self.pool
+    }
+
+    pub(super) fn try_exchange_dns(&self, query: &[u8]) -> Option<Vec<u8>> {
+        self.dns.try_exchange(query)
     }
 
     pub(super) async fn exchange_dns(&self, query: &[u8]) -> Option<Vec<u8>> {
@@ -79,11 +155,11 @@ impl Router {
     }
 
     pub(super) fn plan_tcp(&self, flow: FlowKey) -> RoutePlan {
-        self.plan(Proto::Tcp, flow)
+        self.plan(Protocol::Tcp, flow)
     }
 
     pub(super) fn plan_udp(&self, flow: FlowKey) -> RoutePlan {
-        self.plan(Proto::Udp, flow)
+        self.plan(Protocol::Udp, flow)
     }
 
     pub(super) async fn resolve(&self, plan: RoutePlan) -> Route {
@@ -112,7 +188,7 @@ impl Router {
         match decision {
             None => Route::Unresolved,
             Some((Action::Reject, _)) => Route::Reject,
-            Some((Action::RejectDrop, _)) => Route::Drop,
+            Some((Action::Drop, _)) => Route::Drop,
             Some((Action::Proxy, _)) if !self.has_proxy(pending.proto) => Route::Reject,
             Some((Action::Proxy, _)) => Route::Proxy(pending.target),
             Some((Action::Direct, chosen_ip)) => {
@@ -135,13 +211,13 @@ impl Router {
         }
     }
 
-    fn plan(&self, proto: Proto, flow: FlowKey) -> RoutePlan {
+    fn plan(&self, proto: Protocol, flow: FlowKey) -> RoutePlan {
         let Some(target) = self.resolve_target(flow.dst) else {
             return RoutePlan::Ready(Route::Reject);
         };
         let sync_action = self.rules.match_sync(proto, &target.addr);
         match sync_action {
-            Some(Action::RejectDrop) => RoutePlan::Ready(Route::Drop),
+            Some(Action::Drop) => RoutePlan::Ready(Route::Drop),
             Some(Action::Reject) => RoutePlan::Ready(Route::Reject),
             Some(Action::Proxy) if !self.has_proxy(proto) => RoutePlan::Ready(Route::Reject),
             Some(Action::Proxy) => RoutePlan::Ready(Route::Proxy(target)),
@@ -191,10 +267,10 @@ impl Router {
         }
     }
 
-    fn has_proxy(&self, proto: Proto) -> bool {
+    fn has_proxy(&self, proto: Protocol) -> bool {
         match proto {
-            Proto::Tcp => self.has_tcp_proxy,
-            Proto::Udp => self.has_udp_proxy,
+            Protocol::Tcp => self.has_tcp_proxy,
+            Protocol::Udp => self.has_udp_proxy,
         }
     }
 }
@@ -209,7 +285,6 @@ mod tests {
     use domain::rdata::{A, Aaaa};
 
     use super::*;
-    use crate::config::TunConfig;
     use crate::net::{Connector, bind_udp};
 
     #[test]
@@ -253,7 +328,7 @@ mod tests {
                 std::process::id()
             ));
             let _ = std::fs::remove_file(&snap);
-            let cfg = TunConfig {
+            let cfg = config::Tun {
                 dns_upstream: dns_addr,
                 fake_ip_snapshot: snap.clone(),
                 rules: vec![
@@ -266,18 +341,18 @@ mod tests {
             let pool = Arc::new(
                 FakeIpPool::new(cfg.ipv4_cidr, cfg.ipv6_cidr, &[dns_addr.ip()], &snap).unwrap(),
             );
-            let dns = Arc::new(DnsEngine::new(
+            let dns = Arc::new(dns::Engine::new(
                 Arc::clone(&pool),
                 Connector::direct(),
                 dns_addr,
             ));
-            let rules = RuleEngine::new(&cfg).unwrap();
-            let router = Router::new(Arc::clone(&pool), dns, rules, true, true);
+            let rules = rule::Engine::new(&cfg).unwrap();
+            let router = Router::from_parts(Arc::clone(&pool), dns, rules, true, true);
             let fake_v6 = pool.allocate_v6("dual.direct.test").unwrap();
             let fake_v6_only_direct = pool.allocate_v6("v6only.direct.test").unwrap();
             let fake_v6_only_proxy = pool.allocate_v6("v6only.proxy.test").unwrap();
 
-            router.set_ipv6_enabled(false);
+            router.update_network(&[], false);
             let src_v6 = SocketAddr::new(
                 IpAddr::V6(Ipv6Addr::new(0xfc00, 0, 0, 0, 0, 0, 0, 1)),
                 50000,

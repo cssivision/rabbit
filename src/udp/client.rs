@@ -4,7 +4,6 @@ use std::future::{Future, poll_fn};
 use std::hash::Hash;
 use std::io;
 use std::net::SocketAddr;
-use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll, ready};
 use std::time::{Duration, Instant};
@@ -13,6 +12,7 @@ use awak::Task;
 use awak::net::UdpSocket;
 use awak::time::{Interval, interval_at};
 use bytes::Bytes;
+use futures_util::future::join_all;
 
 use super::{
     AtomicInstant, Opener, Sealer, client_pair, is_transient_recv_error, socks5, with_bufs,
@@ -63,7 +63,7 @@ impl Downstream for Socks5Downstream {
 pub(crate) async fn serve(local_addr: SocketAddr, dialer: Dialer) -> io::Result<()> {
     let socket = bind_udp(local_addr)?;
     log::info!("listening for SOCKS5 UDP on {local_addr}");
-    Relay::new(socket, dialer).await
+    Relay::new(socket, dialer).run().await
 }
 
 #[derive(Clone)]
@@ -159,7 +159,7 @@ where
                 };
 
                 let (source, plain) = match self.opener.open(&mut recv[..n]) {
-                    Ok(v) if v.1.len() <= consts::MAX_UDP_PAYLOAD_LEN => v,
+                    Ok(v) if v.1.len() <= consts::UDP_MAX_PAYLOAD_LEN => v,
                     Ok(_) => continue,
                     Err(e) => {
                         log::debug!("UDP client open reply for {}: {e}", self.key);
@@ -227,7 +227,7 @@ impl Session {
         send_buf: &mut Vec<u8>,
     ) -> Poll<io::Result<()>> {
         if self.poll_flush(cx)?.is_pending() {
-            if self.pending.len() >= consts::MAX_PENDING_PACKETS {
+            if self.pending.len() >= consts::UDP_MAX_PENDING_PACKETS {
                 log::debug!("UDP client send queue full, dropping packet");
                 return Poll::Pending;
             }
@@ -300,7 +300,7 @@ where
         } else {
             if self.sessions.remove(&key).is_some() {
                 self.stalled.remove(&key);
-            } else if self.sessions.len() >= consts::MAX_UDP_SESSIONS {
+            } else if self.sessions.len() >= consts::UDP_MAX_SESSIONS {
                 self.evict_lru();
             }
             let mut session = self.dialer.connect(Arc::clone(&self.downstream), key)?;
@@ -369,9 +369,10 @@ where
         }
     }
 
-    pub(crate) fn take_tasks(&mut self) -> Vec<Task<()>> {
+    pub(crate) async fn shutdown(&mut self) {
         self.stalled.clear();
-        self.sessions.drain().map(|(_, s)| s.reply_task).collect()
+        let tasks: Vec<_> = self.sessions.drain().map(|(_, s)| s.reply_task).collect();
+        join_all(tasks.into_iter().map(Task::cancel)).await;
     }
 }
 
@@ -395,6 +396,24 @@ impl Relay {
         }
     }
 
+    async fn run(mut self) -> io::Result<()> {
+        let res = poll_fn(|cx| self.poll_step(cx)).await;
+        self.sessions.shutdown().await;
+        res
+    }
+
+    fn poll_step(&mut self, cx: &mut Context) -> Poll<io::Result<()>> {
+        self.sessions.flush_stalled(cx);
+        let _ = self.poll_recv(cx)?;
+
+        while self.ticks.poll_tick(cx).is_ready() {
+            self.sessions
+                .sweep(Instant::now(), consts::UDP_IDLE_TIMEOUT);
+        }
+
+        Poll::Pending
+    }
+
     fn poll_recv(&mut self, cx: &mut Context) -> Poll<io::Result<()>> {
         for _ in 0..consts::MAX_BATCH_PACKETS {
             let (n, peer) = ready!(
@@ -411,24 +430,6 @@ impl Relay {
         }
         cx.waker().wake_by_ref();
         Poll::Ready(Ok(()))
-    }
-}
-
-impl Future for Relay {
-    type Output = io::Result<()>;
-
-    fn poll(self: Pin<&mut Self>, cx: &mut Context) -> Poll<Self::Output> {
-        let this = self.get_mut();
-
-        this.sessions.flush_stalled(cx);
-        let _ = this.poll_recv(cx)?;
-
-        while this.ticks.poll_tick(cx).is_ready() {
-            this.sessions
-                .sweep(Instant::now(), consts::UDP_IDLE_TIMEOUT);
-        }
-
-        Poll::Pending
     }
 }
 
@@ -620,7 +621,7 @@ mod tests {
                 .connect(relay.sessions.downstream.clone(), peer_addr)
                 .unwrap();
             let mut wire = Vec::new();
-            for seq in 0..consts::MAX_PENDING_PACKETS as u16 {
+            for seq in 0..consts::UDP_MAX_PENDING_PACKETS as u16 {
                 session
                     .sealer
                     .seal(&target, &seq.to_be_bytes(), &mut wire)
@@ -630,18 +631,18 @@ mod tests {
             relay.sessions.sessions.insert(peer_addr, session);
             relay.sessions.stalled.insert(peer_addr);
 
-            let relay_task = awak::spawn(relay);
+            let relay_task = awak::spawn(relay.run());
 
             let mut frame = Vec::new();
             socks5::encode(
                 &target,
-                &(consts::MAX_PENDING_PACKETS as u16).to_be_bytes(),
+                &(consts::UDP_MAX_PENDING_PACKETS as u16).to_be_bytes(),
                 &mut frame,
             );
             peer_sock.send_to(&frame, local_addr).await.unwrap();
 
             let mut buf = [0u8; 256];
-            for expected in 0..=consts::MAX_PENDING_PACKETS as u16 {
+            for expected in 0..=consts::UDP_MAX_PENDING_PACKETS as u16 {
                 let (n, _) =
                     awak::time::timeout(Duration::from_secs(1), server_sock.recv_from(&mut buf))
                         .await
