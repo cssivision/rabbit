@@ -4,6 +4,7 @@ mod stream;
 
 use std::io;
 use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 pub(crate) use aead::AeadCipher;
 use base64::Engine;
@@ -13,9 +14,7 @@ use md5::compute;
 use serde::{Deserialize, Serialize};
 use sha1::Sha1;
 
-const MD5_LEN: usize = 16;
-const AEAD2022_SUBKEY_CONTEXT: &str = "shadowsocks 2022 session subkey";
-pub(crate) const TAG_LEN: usize = 16;
+use crate::consts;
 
 #[derive(Clone, Copy)]
 pub(super) enum Direction {
@@ -145,7 +144,11 @@ impl Method {
     }
 
     pub fn tag_len(self) -> usize {
-        if self.is_aead() { TAG_LEN } else { 0 }
+        if self.is_aead() {
+            consts::AEAD_TAG_LEN
+        } else {
+            0
+        }
     }
 
     pub fn max_payload_len(self) -> usize {
@@ -251,8 +254,15 @@ impl Decryptor {
     }
 }
 
+pub(crate) fn unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
 pub(super) fn derive_blake3_subkey(key: &[u8], salt: &[u8]) -> [u8; 32] {
-    let mut hasher = blake3::Hasher::new_derive_key(AEAD2022_SUBKEY_CONTEXT);
+    let mut hasher = blake3::Hasher::new_derive_key(consts::AEAD2022_SUBKEY_CONTEXT);
     hasher.update(key);
     hasher.update(salt);
     *hasher.finalize().as_bytes()
@@ -265,12 +275,12 @@ pub(super) fn hkdf_sha1(secret: &[u8], salt: &[u8], info: &[u8], out: &mut [u8])
 }
 
 fn derive_evp_key(password: &[u8], key_len: usize) -> Vec<u8> {
-    let rounds = key_len.div_ceil(MD5_LEN);
-    let mut key = Vec::with_capacity(rounds * MD5_LEN);
+    let rounds = key_len.div_ceil(consts::MD5_LEN);
+    let mut key = Vec::with_capacity(rounds * consts::MD5_LEN);
     key.extend_from_slice(compute(password).as_slice());
     for round in 1..rounds {
-        let prev = &key[(round - 1) * MD5_LEN..round * MD5_LEN];
-        let mut material = Vec::with_capacity(MD5_LEN + password.len());
+        let prev = &key[(round - 1) * consts::MD5_LEN..round * consts::MD5_LEN];
+        let mut material = Vec::with_capacity(consts::MD5_LEN + password.len());
         material.extend_from_slice(prev);
         material.extend_from_slice(password);
         key.extend_from_slice(compute(material).as_slice());

@@ -9,8 +9,7 @@ use smoltcp::wire::{IpCidr, Ipv4Cidr, Ipv6Cidr};
 use super::domain::{self, DomainSet};
 use super::geo::{parse_asn, parse_country};
 use super::{Action, Matcher, invalid_input};
-
-const MAX_COMPOUND_DEPTH: usize = 16;
+use crate::consts;
 
 /// Parsed top-level rule statement produced from a single configuration line.
 pub(super) enum Stmt {
@@ -126,7 +125,7 @@ fn parse_expr(kind: &str, val: &str, no_resolve: bool, depth: usize) -> io::Resu
 }
 
 fn parse_compound(kind: &str, val: &str, no_resolve: bool, depth: usize) -> io::Result<Matcher> {
-    if depth >= MAX_COMPOUND_DEPTH {
+    if depth >= consts::MAX_RULE_COMPOUND_DEPTH {
         return Err(invalid_input("compound rule nesting exceeds limit"));
     }
     let subs: Vec<Matcher> = unwrap_paren_list(val)?

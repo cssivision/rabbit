@@ -7,24 +7,7 @@ use std::sync::{Arc, Mutex};
 
 use smoltcp::wire::{Ipv4Cidr, Ipv6Cidr};
 
-const MAX_FAKE_IP_ENTRIES: usize = 65_536;
-
-/// Non-unicast or link-pinned IPv4 subnets unsuitable for TUN Fake-IP allocation.
-const RESERVED_V4_CIDRS: &[Ipv4Cidr] = &[
-    Ipv4Cidr::new(Ipv4Addr::new(0, 0, 0, 0), 8), // 0.0.0.0/8 (RFC 1122 "this network")
-    Ipv4Cidr::new(Ipv4Addr::new(127, 0, 0, 0), 8), // 127.0.0.0/8 (loopback)
-    Ipv4Cidr::new(Ipv4Addr::new(169, 254, 0, 0), 16), // 169.254.0.0/16 (RFC 3927 link-local)
-    Ipv4Cidr::new(Ipv4Addr::new(224, 0, 0, 0), 3), // 224.0.0.0/3 (multicast + reserved + broadcast)
-];
-
-/// Non-unicast, link-pinned, or IPv4-mapped IPv6 subnets unsuitable for TUN Fake-IP allocation.
-const RESERVED_V6_CIDRS: &[Ipv6Cidr] = &[
-    Ipv6Cidr::new(Ipv6Addr::UNSPECIFIED, 128), // ::/128
-    Ipv6Cidr::new(Ipv6Addr::LOCALHOST, 128),   // ::1/128
-    Ipv6Cidr::new(Ipv6Addr::new(0, 0, 0, 0, 0, 0xffff, 0, 0), 96), // ::ffff:0:0/96 (IPv4-mapped)
-    Ipv6Cidr::new(Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 0), 10), // fe80::/10 (link-local)
-    Ipv6Cidr::new(Ipv6Addr::new(0xff00, 0, 0, 0, 0, 0, 0, 0), 8), // ff00::/8 (multicast)
-];
+use crate::consts;
 
 /// Bounded dual-stack Fake-IP pool with amortized O(1) CLOCK (second-chance) eviction.
 ///
@@ -32,8 +15,8 @@ const RESERVED_V6_CIDRS: &[Ipv6Cidr] = &[
 /// (`offset = v4 - v4_net`, `v6 = v6_net | offset`), sharing a single `Vec<Entry>`, CLOCK
 /// `used` bit, and `<ipv4>\t<domain>` snapshot across both address families.
 pub(in crate::tun) struct FakeIpPool {
-    v4_cidr: Ipv4Cidr,
-    v6_cidr: Ipv6Cidr,
+    ipv4_cidr: Ipv4Cidr,
+    ipv6_cidr: Ipv6Cidr,
     reserved: Box<[Ipv4Addr]>,
     max_entries: usize,
     snapshot: SnapshotFile,
@@ -57,48 +40,59 @@ struct PoolInner {
 
 impl FakeIpPool {
     pub(in crate::tun) fn new(
-        v4_cidr: Ipv4Cidr,
-        v6_cidr: Ipv6Cidr,
+        ipv4_cidr: Ipv4Cidr,
+        ipv6_cidr: Ipv6Cidr,
         extra_reserved: &[IpAddr],
         snapshot_path: impl Into<PathBuf>,
     ) -> io::Result<Self> {
-        if RESERVED_V4_CIDRS
+        if consts::RESERVED_IPV4_CIDRS
             .iter()
-            .any(|res| v4_cidr.contains_subnet(res) || res.contains_subnet(&v4_cidr))
+            .any(|res| ipv4_cidr.contains_subnet(res) || res.contains_subnet(&ipv4_cidr))
         {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                format!("Fake-IPv4 CIDR {v4_cidr} overlaps reserved address space"),
+                format!("Fake-IPv4 CIDR {ipv4_cidr} overlaps reserved address space"),
             ));
         }
-        if RESERVED_V6_CIDRS
+        if consts::RESERVED_IPV6_CIDRS
             .iter()
-            .any(|res| v6_cidr.contains_subnet(res) || res.contains_subnet(&v6_cidr))
+            .any(|res| ipv6_cidr.contains_subnet(res) || res.contains_subnet(&ipv6_cidr))
         {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                format!("Fake-IPv6 CIDR {v6_cidr} overlaps reserved address space"),
+                format!("Fake-IPv6 CIDR {ipv6_cidr} overlaps reserved address space"),
             ));
         }
-        if 128 - v6_cidr.prefix_len() < 32 - v4_cidr.prefix_len() {
+        if 128 - ipv6_cidr.prefix_len() < 32 - ipv4_cidr.prefix_len() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                format!("Fake-IPv6 CIDR {v6_cidr} has fewer host bits than {v4_cidr}"),
+                format!("Fake-IPv6 CIDR {ipv6_cidr} has fewer host bits than {ipv4_cidr}"),
             ));
         }
 
-        let v4_cidr = v4_cidr.network();
-        let v6_cidr = normalize_v6_cidr(v6_cidr);
-        let first = v4_cidr.address();
-        let Some(last) = v4_cidr.broadcast() else {
+        let ipv4_cidr = ipv4_cidr.network();
+        let ipv6_cidr = normalize_ipv6_cidr(ipv6_cidr);
+        let first = ipv4_cidr.address();
+        let Some(last) = ipv4_cidr.broadcast() else {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                format!("Fake-IPv4 CIDR {v4_cidr} has no usable host addresses after reservations"),
+                format!(
+                    "Fake-IPv4 CIDR {ipv4_cidr} has no usable host addresses after reservations"
+                ),
             ));
         };
 
         let v4_net = first.to_bits();
         let v4_last = last.to_bits();
+
+        let mut pool = Self {
+            ipv4_cidr,
+            ipv6_cidr,
+            reserved: Box::new([]),
+            max_entries: 0,
+            snapshot: SnapshotFile::new(snapshot_path),
+            inner: Mutex::new(PoolInner::new(v4_net)),
+        };
 
         let mut reserved = Vec::with_capacity(5 + extra_reserved.len());
         // Reserve offsets `0..4` (`.0` network, `.1` default TUN local, `.2` default virtual DNS,
@@ -111,11 +105,7 @@ impl FakeIpPool {
         }
         reserved.push(last);
         for &raw in extra_reserved {
-            let mapped = match raw.to_canonical() {
-                IpAddr::V4(v4) => v4_cidr.contains_addr(&v4).then_some(v4),
-                IpAddr::V6(v6) => map_v6_to_v4(v4_cidr, v6_cidr, v6),
-            };
-            if let Some(v4) = mapped {
+            if let Some(v4) = pool.to_slot_v4(raw) {
                 reserved.push(v4);
             }
         }
@@ -127,44 +117,35 @@ impl FakeIpPool {
         if usable == 0 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                format!("Fake-IPv4 CIDR {v4_cidr} has no usable host addresses after reservations"),
+                format!(
+                    "Fake-IPv4 CIDR {ipv4_cidr} has no usable host addresses after reservations"
+                ),
             ));
         }
 
-        let max_entries = usable.min(MAX_FAKE_IP_ENTRIES as u64) as usize;
-        let mut pool = Self {
-            v4_cidr,
-            v6_cidr,
-            reserved: reserved.into_boxed_slice(),
-            max_entries,
-            snapshot: SnapshotFile::new(snapshot_path),
-            inner: Mutex::new(PoolInner::new(v4_net)),
-        };
+        pool.reserved = reserved.into_boxed_slice();
+        pool.max_entries = usable.min(consts::MAX_FAKE_IP_ENTRIES as u64) as usize;
         pool.load_snapshot()?;
         Ok(pool)
     }
 
-    pub(in crate::tun) fn v4_cidr(&self) -> Ipv4Cidr {
-        self.v4_cidr
+    pub(in crate::tun) fn ipv4_cidr(&self) -> Ipv4Cidr {
+        self.ipv4_cidr
     }
 
-    pub(in crate::tun) fn tun_v4(&self) -> Ipv4Addr {
-        Ipv4Addr::from_bits(self.v4_cidr.address().to_bits() + 1)
+    pub(in crate::tun) fn tun_ipv4_addr(&self) -> Ipv4Addr {
+        Ipv4Addr::from_bits(self.ipv4_cidr.address().to_bits() + 1)
     }
 
-    pub(in crate::tun) fn dns_v4(&self) -> Ipv4Addr {
-        Ipv4Addr::from_bits(self.v4_cidr.address().to_bits() + 2)
-    }
-
-    pub(in crate::tun) fn tun_v6_cidr(&self) -> Ipv6Cidr {
-        let addr = Ipv6Addr::from_bits(self.v6_cidr.address().to_bits() | 1);
-        Ipv6Cidr::new(addr, self.v6_cidr.prefix_len())
+    pub(in crate::tun) fn tun_ipv6_cidr(&self) -> Ipv6Cidr {
+        let addr = Ipv6Addr::from_bits(self.ipv6_cidr.address().to_bits() | 1);
+        Ipv6Cidr::new(addr, self.ipv6_cidr.prefix_len())
     }
 
     pub(in crate::tun) fn contains(&self, ip: impl Into<IpAddr>) -> bool {
         match ip.into().to_canonical() {
-            IpAddr::V4(v4) => self.v4_cidr.contains_addr(&v4),
-            IpAddr::V6(v6) => self.v6_cidr.contains_addr(&v6),
+            IpAddr::V4(v4) => self.ipv4_cidr.contains_addr(&v4),
+            IpAddr::V6(v6) => self.ipv6_cidr.contains_addr(&v6),
         }
     }
 
@@ -214,9 +195,9 @@ impl FakeIpPool {
     /// Allocates or returns the paired IPv6 Fake-IP for `domain` at the identical slot offset.
     pub(in crate::tun) fn allocate_v6(&self, domain: &str) -> Option<Ipv6Addr> {
         let v4 = self.allocate_v4(domain)?;
-        let offset = v4.to_bits() - self.v4_cidr.address().to_bits();
+        let offset = v4.to_bits() - self.ipv4_cidr.address().to_bits();
         Some(Ipv6Addr::from_bits(
-            self.v6_cidr.address().to_bits() | u128::from(offset),
+            self.ipv6_cidr.address().to_bits() | u128::from(offset),
         ))
     }
 
@@ -260,14 +241,25 @@ impl FakeIpPool {
 
     fn to_slot_v4(&self, ip: IpAddr) -> Option<Ipv4Addr> {
         match ip.to_canonical() {
-            IpAddr::V4(v4) => self.v4_cidr.contains_addr(&v4).then_some(v4),
-            IpAddr::V6(v6) => map_v6_to_v4(self.v4_cidr, self.v6_cidr, v6),
+            IpAddr::V4(v4) => self.ipv4_cidr.contains_addr(&v4).then_some(v4),
+            IpAddr::V6(v6) => self.map_v6_to_v4(v6),
         }
+    }
+
+    fn map_v6_to_v4(&self, v6: Ipv6Addr) -> Option<Ipv4Addr> {
+        if !self.ipv6_cidr.contains_addr(&v6) {
+            return None;
+        }
+        let v4_net = self.ipv4_cidr.address().to_bits();
+        let v4_last = self.ipv4_cidr.broadcast()?.to_bits();
+        let offset = u32::try_from(v6.to_bits() - self.ipv6_cidr.address().to_bits()).ok()?;
+        let mapped = v4_net.checked_add(offset).filter(|&b| b <= v4_last)?;
+        Some(Ipv4Addr::from_bits(mapped))
     }
 
     fn load_snapshot(&mut self) -> io::Result<()> {
         let Self {
-            v4_cidr,
+            ipv4_cidr,
             reserved,
             max_entries,
             snapshot,
@@ -281,7 +273,7 @@ impl FakeIpPool {
                 inner.dirty = true;
                 return;
             };
-            if !v4_cidr.contains_addr(&ip) || reserved.binary_search(&ip).is_ok() {
+            if !ipv4_cidr.contains_addr(&ip) || reserved.binary_search(&ip).is_ok() {
                 inner.dirty = true;
                 return;
             }
@@ -301,7 +293,7 @@ impl FakeIpPool {
     }
 
     fn next_unallocated_ip(&self, inner: &mut PoolInner) -> Option<Ipv4Addr> {
-        let v4_last = self.v4_cidr.broadcast()?.to_bits();
+        let v4_last = self.ipv4_cidr.broadcast()?.to_bits();
         while inner.next_ip <= v4_last {
             let candidate = Ipv4Addr::from_bits(inner.next_ip);
             // Safe: `FakeIpPool::new` rejects `>= 224.0.0.0`, so `v4_last < u32::MAX`.
@@ -318,7 +310,7 @@ impl FakeIpPool {
     }
 }
 
-const fn normalize_v6_cidr(cidr: Ipv6Cidr) -> Ipv6Cidr {
+const fn normalize_ipv6_cidr(cidr: Ipv6Cidr) -> Ipv6Cidr {
     let prefix = cidr.prefix_len();
     let net_bits = if prefix == 0 {
         0
@@ -326,17 +318,6 @@ const fn normalize_v6_cidr(cidr: Ipv6Cidr) -> Ipv6Cidr {
         cidr.address().to_bits() & (u128::MAX << (128 - prefix))
     };
     Ipv6Cidr::new(Ipv6Addr::from_bits(net_bits), prefix)
-}
-
-fn map_v6_to_v4(v4_cidr: Ipv4Cidr, v6_cidr: Ipv6Cidr, v6: Ipv6Addr) -> Option<Ipv4Addr> {
-    if !v6_cidr.contains_addr(&v6) {
-        return None;
-    }
-    let v4_net = v4_cidr.address().to_bits();
-    let v4_last = v4_cidr.broadcast()?.to_bits();
-    let offset = u32::try_from(v6.to_bits() - v6_cidr.address().to_bits()).ok()?;
-    let mapped = v4_net.checked_add(offset).filter(|&b| b <= v4_last)?;
-    Some(Ipv4Addr::from_bits(mapped))
 }
 
 impl PoolInner {
@@ -547,12 +528,12 @@ mod tests {
 
         // `/29` (`198.18.0.0..=198.18.0.7`) paired with non-zero host bit `198.18.0.3/29` + `fc00::1/64`
         // normalizes to network addresses and, with extra reserved `fc00::5`, leaves `{4, 6}` usable.
-        let v4_cidr: Ipv4Cidr = "198.18.0.3/29".parse().unwrap();
-        let v6_cidr: Ipv6Cidr = "fc00::1/64".parse().unwrap();
+        let ipv4_cidr: Ipv4Cidr = "198.18.0.3/29".parse().unwrap();
+        let ipv6_cidr: Ipv6Cidr = "fc00::1/64".parse().unwrap();
         let extra = [IpAddr::V6("fc00::5".parse().unwrap())];
-        let pool = FakeIpPool::new(v4_cidr, v6_cidr, &extra, temp_snapshot_path()).unwrap();
-        assert_eq!(pool.v4_cidr(), "198.18.0.0/29".parse().unwrap());
-        assert_eq!(pool.v6_cidr, "fc00::/64".parse().unwrap());
+        let pool = FakeIpPool::new(ipv4_cidr, ipv6_cidr, &extra, temp_snapshot_path()).unwrap();
+        assert_eq!(pool.ipv4_cidr(), "198.18.0.0/29".parse().unwrap());
+        assert_eq!(pool.ipv6_cidr, "fc00::/64".parse().unwrap());
 
         let is_usable = |ip: IpAddr| {
             pool.to_slot_v4(ip)
@@ -608,8 +589,8 @@ mod tests {
     #[test]
     fn lazy_cursor_and_clock_protects_hot_domains_across_v4_and_v6() {
         // `/29` without extra reservations has 3 usable offsets: 4, 5, 6.
-        let v4_cidr: Ipv4Cidr = "198.18.0.0/29".parse().unwrap();
-        let pool = FakeIpPool::new(v4_cidr, default_v6(), &[], temp_snapshot_path()).unwrap();
+        let ipv4_cidr: Ipv4Cidr = "198.18.0.0/29".parse().unwrap();
+        let pool = FakeIpPool::new(ipv4_cidr, default_v6(), &[], temp_snapshot_path()).unwrap();
 
         let hot_v4 = pool.allocate_v4("hot.example").unwrap();
         let hot_v6 = pool.allocate_v6("hot.example").unwrap();
@@ -663,8 +644,8 @@ mod tests {
 
     #[test]
     fn case_folding_trailing_dot_and_invalid_hosts() {
-        let v4_cidr: Ipv4Cidr = "198.18.0.0/24".parse().unwrap();
-        let pool = FakeIpPool::new(v4_cidr, default_v6(), &[], temp_snapshot_path()).unwrap();
+        let ipv4_cidr: Ipv4Cidr = "198.18.0.0/24".parse().unwrap();
+        let pool = FakeIpPool::new(ipv4_cidr, default_v6(), &[], temp_snapshot_path()).unwrap();
 
         let v4 = pool.allocate_v4("GitHub.COM.").unwrap();
         assert_eq!(pool.allocate_v4("github.com"), Some(v4));
@@ -726,10 +707,10 @@ mod tests {
         ));
         let snap_path = dir.join("fakeip.snapshot");
 
-        let v4_cidr: Ipv4Cidr = "198.18.0.0/29".parse().unwrap();
+        let ipv4_cidr: Ipv4Cidr = "198.18.0.0/29".parse().unwrap();
 
         // Missing file on `new` is a no-op, and saving an empty clean pool creates nothing.
-        let pool = FakeIpPool::new(v4_cidr, default_v6(), &[], &snap_path).unwrap();
+        let pool = FakeIpPool::new(ipv4_cidr, default_v6(), &[], &snap_path).unwrap();
         pool.save_snapshot().unwrap();
         assert!(!snap_path.exists());
 
@@ -772,7 +753,7 @@ mod tests {
         raw.extend_from_slice(b"\xff\xfe\tnon_utf8.example\n");
         fs::write(&snap_path, raw).unwrap();
 
-        let restored = FakeIpPool::new(v4_cidr, default_v6(), &[], &snap_path).unwrap();
+        let restored = FakeIpPool::new(ipv4_cidr, default_v6(), &[], &snap_path).unwrap();
         assert_eq!(restored.peek(ip_a).as_deref(), Some("alpha.example"));
         assert_eq!(
             restored

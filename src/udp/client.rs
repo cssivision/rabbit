@@ -1,7 +1,6 @@
-use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
-use std::future::Future;
+use std::future::{Future, poll_fn};
 use std::hash::Hash;
 use std::io;
 use std::net::SocketAddr;
@@ -16,39 +15,48 @@ use awak::time::{Interval, interval_at};
 use bytes::Bytes;
 
 use super::{
-    AtomicInstant, MAX_PAYLOAD, MAX_PENDING_PACKETS, RECV_SIZE, Sealer, client_session, socks5,
+    AtomicInstant, Opener, Sealer, client_pair, is_transient_recv_error, socks5, with_bufs,
 };
 use crate::addr::Address;
 use crate::cipher::Key;
+use crate::consts;
 use crate::net::{Connector, bind_udp};
-use crate::{CHECK_INTERVAL, IDLE_TIMEOUT};
-
-const MAX_BATCH_PACKETS: usize = 64;
-const MAX_CLIENT_SESSIONS: usize = 1024;
 
 /// Delivers decrypted upstream UDP replies back to a local peer (SOCKS5 socket or TUN device).
 pub(crate) trait Downstream<K = SocketAddr>: Send + Sync + 'static {
-    fn send_to<'a>(
+    fn poll_send_to(
+        &self,
+        cx: &mut Context,
+        key: K,
+        source: &Address,
+        payload: &[u8],
+        send_buf: &mut Vec<u8>,
+    ) -> Poll<io::Result<()>>;
+
+    fn send_encoded<'a>(
         &'a self,
         key: K,
-        remote_src: &'a Address,
-        payload: &'a [u8],
-        scratch: &'a mut Vec<u8>,
+        packet: &'a [u8],
     ) -> impl Future<Output = io::Result<()>> + Send + 'a;
 }
 
 struct Socks5Downstream(UdpSocket);
 
 impl Downstream for Socks5Downstream {
-    async fn send_to(
+    fn poll_send_to(
         &self,
+        cx: &mut Context,
         peer: SocketAddr,
-        remote_src: &Address,
+        source: &Address,
         payload: &[u8],
-        scratch: &mut Vec<u8>,
-    ) -> io::Result<()> {
-        socks5::encode(remote_src, payload, scratch);
-        self.0.send_to(scratch, peer).await.map(|_| ())
+        send_buf: &mut Vec<u8>,
+    ) -> Poll<io::Result<()>> {
+        socks5::encode(source, payload, send_buf);
+        self.0.poll_send_to(cx, send_buf, peer).map_ok(|_| ())
+    }
+
+    async fn send_encoded(&self, peer: SocketAddr, packet: &[u8]) -> io::Result<()> {
+        self.0.send_to(packet, peer).await.map(|_| ())
     }
 }
 
@@ -66,6 +74,10 @@ pub(crate) struct Dialer {
 }
 
 impl Dialer {
+    pub(crate) fn new(server_addr: SocketAddr, key: Key) -> Self {
+        Self::with_connector(server_addr, key, Connector::direct())
+    }
+
     pub(crate) fn with_connector(server_addr: SocketAddr, key: Key, connector: Connector) -> Self {
         Self {
             server_addr,
@@ -83,51 +95,27 @@ impl Dialer {
         K: Copy + fmt::Display + Send + Sync + 'static,
         D: Downstream<K>,
     {
-        let (sealer, mut opener) = client_session(&self.key)?;
+        let (sealer, opener) = client_pair(&self.key)?;
         let (upstream, generation) = self.connector.connect_udp_tagged(self.server_addr)?;
         let upstream = Arc::new(upstream);
         let last_active = AtomicInstant::new(Instant::now());
-        let reply_task = {
-            let upstream = Arc::clone(&upstream);
-            let last_active = last_active.clone();
-
-            awak::spawn(async move {
-                let mut recv_buf = vec![0u8; RECV_SIZE];
-                let mut send_buf = Vec::new();
-                loop {
-                    let n = match upstream.recv(&mut recv_buf).await {
-                        Ok(n) => n,
-                        Err(e)
-                            if matches!(
-                                e.kind(),
-                                io::ErrorKind::ConnectionRefused | io::ErrorKind::Interrupted
-                            ) =>
-                        {
-                            log::debug!("UDP client upstream recv: {e}");
-                            continue;
-                        }
-                        Err(e) => {
-                            log::debug!("UDP client upstream session ended: {e}");
-                            break;
-                        }
-                    };
-
-                    let (source, plain) = match opener.open(&mut recv_buf[..n]) {
-                        Ok(v) if v.1.len() <= MAX_PAYLOAD => v,
-                        Ok(_) => continue,
-                        Err(e) => {
-                            log::debug!("UDP client open reply for {key}: {e}");
-                            continue;
-                        }
-                    };
-
-                    last_active.update(Instant::now());
-                    if let Err(e) = downstream.send_to(key, &source, plain, &mut send_buf).await {
-                        log::debug!("UDP client reply to {key}: {e}");
+        let mut reply = Reply {
+            upstream: Arc::clone(&upstream),
+            opener,
+            downstream,
+            key,
+            last_active: last_active.clone(),
+        };
+        let reply_task = awak::spawn(async move {
+            while let Some(pkt) = poll_fn(|cx| reply.poll_batch(cx)).await {
+                if let Err(e) = reply.downstream.send_encoded(reply.key, &pkt).await {
+                    log::debug!("UDP client reply to {}: {e}", reply.key);
+                    if e.kind() == io::ErrorKind::BrokenPipe {
+                        break;
                     }
                 }
-            })
-        };
+            }
+        });
 
         Ok(Session {
             upstream,
@@ -135,7 +123,70 @@ impl Dialer {
             pending: VecDeque::new(),
             last_active,
             generation,
-            _reply_task: reply_task,
+            reply_task,
+        })
+    }
+}
+
+struct Reply<D, K> {
+    upstream: Arc<UdpSocket>,
+    opener: Opener,
+    downstream: Arc<D>,
+    key: K,
+    last_active: AtomicInstant,
+}
+
+impl<D, K> Reply<D, K>
+where
+    K: Copy + fmt::Display,
+    D: Downstream<K>,
+{
+    fn poll_batch(&mut self, cx: &mut Context) -> Poll<Option<Box<[u8]>>> {
+        with_bufs(|recv, send| {
+            let mut touched = false;
+            for _ in 0..consts::MAX_BATCH_PACKETS {
+                let n = match self.upstream.poll_recv(cx, recv) {
+                    Poll::Ready(Ok(n)) => n,
+                    Poll::Ready(Err(e)) if is_transient_recv_error(&e) => {
+                        log::debug!("UDP client upstream recv: {e}");
+                        continue;
+                    }
+                    Poll::Ready(Err(e)) => {
+                        log::debug!("UDP client upstream session ended: {e}");
+                        return Poll::Ready(None);
+                    }
+                    Poll::Pending => return Poll::Pending,
+                };
+
+                let (source, plain) = match self.opener.open(&mut recv[..n]) {
+                    Ok(v) if v.1.len() <= consts::MAX_UDP_PAYLOAD_LEN => v,
+                    Ok(_) => continue,
+                    Err(e) => {
+                        log::debug!("UDP client open reply for {}: {e}", self.key);
+                        continue;
+                    }
+                };
+
+                if !touched {
+                    touched = true;
+                    self.last_active.update(Instant::now());
+                }
+                match self
+                    .downstream
+                    .poll_send_to(cx, self.key, &source, plain, send)
+                {
+                    Poll::Ready(Ok(())) => {}
+                    Poll::Ready(Err(e)) => {
+                        log::debug!("UDP client reply to {}: {e}", self.key);
+                        if e.kind() == io::ErrorKind::BrokenPipe {
+                            return Poll::Ready(None);
+                        }
+                    }
+                    Poll::Pending => return Poll::Ready(Some(send.as_slice().into())),
+                }
+            }
+            cx.waker().wake_by_ref();
+            Poll::Pending
         })
     }
 }
@@ -146,7 +197,7 @@ struct Session {
     pending: VecDeque<Bytes>,
     last_active: AtomicInstant,
     generation: u32,
-    _reply_task: Task<()>,
+    reply_task: Task<()>,
 }
 
 impl Session {
@@ -168,7 +219,7 @@ impl Session {
         Poll::Ready(Ok(()))
     }
 
-    fn poll_send(
+    fn poll_send_to(
         &mut self,
         cx: &mut Context,
         target: &Address,
@@ -176,7 +227,7 @@ impl Session {
         send_buf: &mut Vec<u8>,
     ) -> Poll<io::Result<()>> {
         if self.poll_flush(cx)?.is_pending() {
-            if self.pending.len() >= MAX_PENDING_PACKETS {
+            if self.pending.len() >= consts::MAX_PENDING_PACKETS {
                 log::debug!("UDP client send queue full, dropping packet");
                 return Poll::Pending;
             }
@@ -203,13 +254,13 @@ impl Session {
         }
     }
 
-    fn active(&self, now: Instant, idle: Duration) -> bool {
+    fn is_active(&self, now: Instant, idle: Duration) -> bool {
         now.saturating_duration_since(self.last_active.get()) < idle
     }
 }
 
 /// Bounded, NIC-generation-aware encrypted UDP session table shared by SOCKS5 and TUN.
-pub(crate) struct SessionManager<D, K = SocketAddr> {
+pub(crate) struct SessionTable<D, K = SocketAddr> {
     dialer: Dialer,
     downstream: Arc<D>,
     sessions: HashMap<K, Session>,
@@ -217,7 +268,7 @@ pub(crate) struct SessionManager<D, K = SocketAddr> {
     send_buf: Vec<u8>,
 }
 
-impl<D, K> SessionManager<D, K>
+impl<D, K> SessionTable<D, K>
 where
     K: Eq + Hash + Copy + fmt::Display + Send + Sync + 'static,
     D: Downstream<K>,
@@ -232,7 +283,7 @@ where
         }
     }
 
-    pub(crate) fn poll_send_to(
+    pub(crate) fn send_to(
         &mut self,
         cx: &mut Context,
         key: K,
@@ -240,25 +291,25 @@ where
         payload: &[u8],
     ) -> io::Result<()> {
         let current_gen = self.dialer.generation();
-        if let Some(existing) = self.sessions.get(&key)
-            && existing.generation != current_gen
+        let poll_res = if let Some(session) = self
+            .sessions
+            .get_mut(&key)
+            .filter(|s| s.generation == current_gen)
         {
-            self.sessions.remove(&key);
-            self.stalled.remove(&key);
-        }
-
-        if !self.sessions.contains_key(&key) && self.sessions.len() >= MAX_CLIENT_SESSIONS {
-            self.evict_lru();
-        }
-
-        let session = match self.sessions.entry(key) {
-            Entry::Occupied(occupied) => occupied.into_mut(),
-            Entry::Vacant(vacant) => {
-                vacant.insert(self.dialer.connect(Arc::clone(&self.downstream), key)?)
+            session.poll_send_to(cx, target, payload, &mut self.send_buf)
+        } else {
+            if self.sessions.remove(&key).is_some() {
+                self.stalled.remove(&key);
+            } else if self.sessions.len() >= consts::MAX_UDP_SESSIONS {
+                self.evict_lru();
             }
+            let mut session = self.dialer.connect(Arc::clone(&self.downstream), key)?;
+            let res = session.poll_send_to(cx, target, payload, &mut self.send_buf);
+            self.sessions.insert(key, session);
+            res
         };
 
-        match session.poll_send(cx, target, payload, &mut self.send_buf) {
+        match poll_res {
             Poll::Ready(Ok(())) => Ok(()),
             Poll::Pending => {
                 self.stalled.insert(key);
@@ -272,7 +323,7 @@ where
         }
     }
 
-    pub(crate) fn poll_stalled(&mut self, cx: &mut Context) {
+    pub(crate) fn flush_stalled(&mut self, cx: &mut Context) {
         if self.stalled.is_empty() {
             return;
         }
@@ -300,7 +351,7 @@ where
     pub(crate) fn sweep(&mut self, now: Instant, idle: Duration) {
         let current_gen = self.dialer.generation();
         self.sessions
-            .retain(|_, session| session.generation == current_gen && session.active(now, idle));
+            .retain(|_, session| session.generation == current_gen && session.is_active(now, idle));
         if !self.stalled.is_empty() {
             self.stalled.retain(|key| self.sessions.contains_key(key));
         }
@@ -317,11 +368,16 @@ where
             self.stalled.remove(&victim);
         }
     }
+
+    pub(crate) fn take_tasks(&mut self) -> Vec<Task<()>> {
+        self.stalled.clear();
+        self.sessions.drain().map(|(_, s)| s.reply_task).collect()
+    }
 }
 
 /// Poll-driven client UDP relay speaking RFC 1928 SOCKS5 UDP locally and encrypted UDP upstream.
 struct Relay {
-    manager: SessionManager<Socks5Downstream>,
+    sessions: SessionTable<Socks5Downstream>,
     recv_buf: Vec<u8>,
     ticks: Interval,
 }
@@ -330,34 +386,31 @@ impl Relay {
     fn new(socket: UdpSocket, dialer: Dialer) -> Self {
         let downstream = Arc::new(Socks5Downstream(socket));
         Self {
-            manager: SessionManager::new(dialer, downstream),
-            recv_buf: vec![0; RECV_SIZE],
-            ticks: interval_at(Instant::now() + CHECK_INTERVAL, CHECK_INTERVAL),
+            sessions: SessionTable::new(dialer, downstream),
+            recv_buf: vec![0; consts::RECV_BUF_SIZE],
+            ticks: interval_at(
+                Instant::now() + consts::CHECK_INTERVAL,
+                consts::CHECK_INTERVAL,
+            ),
         }
     }
 
-    fn poll_recv(&mut self, cx: &mut Context) -> io::Result<bool> {
-        let mut budget = MAX_BATCH_PACKETS;
-        while budget > 0 {
-            match self
-                .manager
-                .downstream
-                .0
-                .poll_recv_from(cx, &mut self.recv_buf)?
-            {
-                Poll::Ready((n, peer)) => {
-                    budget -= 1;
-                    let res = socks5::decode(&self.recv_buf[..n]).and_then(|(target, payload)| {
-                        self.manager.poll_send_to(cx, peer, &target, payload)
-                    });
-                    if let Err(e) = res {
-                        log::debug!("SOCKS5 UDP packet from {peer} dropped: {e}");
-                    }
-                }
-                Poll::Pending => break,
+    fn poll_recv(&mut self, cx: &mut Context) -> Poll<io::Result<()>> {
+        for _ in 0..consts::MAX_BATCH_PACKETS {
+            let (n, peer) = ready!(
+                self.sessions
+                    .downstream
+                    .0
+                    .poll_recv_from(cx, &mut self.recv_buf)
+            )?;
+            let res = socks5::decode(&self.recv_buf[..n])
+                .and_then(|(target, payload)| self.sessions.send_to(cx, peer, &target, payload));
+            if let Err(e) = res {
+                log::debug!("SOCKS5 UDP packet from {peer} dropped: {e}");
             }
         }
-        Ok(budget == 0)
+        cx.waker().wake_by_ref();
+        Poll::Ready(Ok(()))
     }
 }
 
@@ -367,13 +420,12 @@ impl Future for Relay {
     fn poll(self: Pin<&mut Self>, cx: &mut Context) -> Poll<Self::Output> {
         let this = self.get_mut();
 
-        this.manager.poll_stalled(cx);
-        if this.poll_recv(cx)? {
-            cx.waker().wake_by_ref();
-        }
+        this.sessions.flush_stalled(cx);
+        let _ = this.poll_recv(cx)?;
 
         while this.ticks.poll_tick(cx).is_ready() {
-            this.manager.sweep(Instant::now(), IDLE_TIMEOUT);
+            this.sessions
+                .sweep(Instant::now(), consts::UDP_IDLE_TIMEOUT);
         }
 
         Poll::Pending
@@ -406,29 +458,29 @@ mod tests {
             let active_peer: SocketAddr = (Ipv4Addr::LOCALHOST, 40002).into();
 
             let s1 = relay
-                .manager
+                .sessions
                 .dialer
-                .connect(relay.manager.downstream.clone(), stale_peer)
+                .connect(relay.sessions.downstream.clone(), stale_peer)
                 .unwrap();
             s1.last_active.update(base);
             let s2 = relay
-                .manager
+                .sessions
                 .dialer
-                .connect(relay.manager.downstream.clone(), active_peer)
+                .connect(relay.sessions.downstream.clone(), active_peer)
                 .unwrap();
             s2.last_active.update(t_late);
-            relay.manager.sessions.insert(stale_peer, s1);
-            relay.manager.sessions.insert(active_peer, s2);
-            relay.manager.stalled.insert(stale_peer);
-            relay.manager.stalled.insert(active_peer);
+            relay.sessions.sessions.insert(stale_peer, s1);
+            relay.sessions.sessions.insert(active_peer, s2);
+            relay.sessions.stalled.insert(stale_peer);
+            relay.sessions.stalled.insert(active_peer);
 
             relay
-                .manager
+                .sessions
                 .sweep(t_late + Duration::from_secs(5), Duration::from_secs(10));
-            assert!(!relay.manager.sessions.contains_key(&stale_peer));
-            assert!(relay.manager.sessions.contains_key(&active_peer));
-            assert!(!relay.manager.stalled.contains(&stale_peer));
-            assert!(relay.manager.stalled.contains(&active_peer));
+            assert!(!relay.sessions.sessions.contains_key(&stale_peer));
+            assert!(relay.sessions.sessions.contains_key(&active_peer));
+            assert!(!relay.sessions.stalled.contains(&stale_peer));
+            assert!(relay.sessions.stalled.contains(&active_peer));
         });
     }
 
@@ -442,62 +494,56 @@ mod tests {
             let key = Key::new(Method::Blake3Aes128Gcm, "cCOgj5XnbkAoGKhaT/qBqA==").unwrap();
             let connector = Connector::direct();
             let dialer = Dialer::with_connector(server_addr, key, connector.clone());
-            let mut manager = SessionManager::new(dialer, downstream);
+            let mut table = SessionTable::new(dialer, downstream);
 
             let peer_a: SocketAddr = (Ipv4Addr::LOCALHOST, 41001).into();
             let peer_b: SocketAddr = (Ipv4Addr::LOCALHOST, 41002).into();
             let target = Address::Socket((Ipv4Addr::LOCALHOST, 53).into());
             let now = Instant::now();
 
-            std::future::poll_fn(|cx| {
-                Poll::Ready(manager.poll_send_to(cx, peer_a, &target, b"p1"))
-            })
-            .await
-            .unwrap();
-            std::future::poll_fn(|cx| {
-                Poll::Ready(manager.poll_send_to(cx, peer_b, &target, b"p2"))
-            })
-            .await
-            .unwrap();
+            std::future::poll_fn(|cx| Poll::Ready(table.send_to(cx, peer_a, &target, b"p1")))
+                .await
+                .unwrap();
+            std::future::poll_fn(|cx| Poll::Ready(table.send_to(cx, peer_b, &target, b"p2")))
+                .await
+                .unwrap();
 
-            let old_port_a = manager.sessions[&peer_a]
+            let old_port_a = table.sessions[&peer_a]
                 .upstream
                 .local_addr()
                 .unwrap()
                 .port();
-            assert_eq!(manager.sessions[&peer_a].generation, 0);
-            assert_eq!(manager.sessions[&peer_b].generation, 0);
+            assert_eq!(table.sessions[&peer_a].generation, 0);
+            assert_eq!(table.sessions[&peer_b].generation, 0);
 
             // Simulate physical NIC switch (loopback server_addr exempts actual device bind).
             let peer_c: SocketAddr = (Ipv4Addr::LOCALHOST, 41003).into();
             std::future::poll_fn(|cx| {
-                Poll::Ready(manager.poll_send_to(cx, peer_c, &target, b"p_stalled"))
+                Poll::Ready(table.send_to(cx, peer_c, &target, b"p_stalled"))
             })
             .await
             .unwrap();
-            manager.stalled.insert(peer_c);
+            table.stalled.insert(peer_c);
 
-            connector.set_interface_index(NonZeroU32::new(7));
+            connector.update_network(NonZeroU32::new(7));
             assert_eq!(connector.generation(), 1);
 
             // Stalled flush immediately drops sessions pinned to a stale generation.
             std::future::poll_fn(|cx| {
-                manager.poll_stalled(cx);
+                table.flush_stalled(cx);
                 Poll::Ready(())
             })
             .await;
-            assert!(!manager.sessions.contains_key(&peer_c));
-            assert!(!manager.stalled.contains(&peer_c));
+            assert!(!table.sessions.contains_key(&peer_c));
+            assert!(!table.stalled.contains(&peer_c));
 
             // Next send from peer_a immediately replaces its bound session without waiting for sweep.
-            std::future::poll_fn(|cx| {
-                Poll::Ready(manager.poll_send_to(cx, peer_a, &target, b"p3"))
-            })
-            .await
-            .unwrap();
-            assert_eq!(manager.sessions[&peer_a].generation, 1);
+            std::future::poll_fn(|cx| Poll::Ready(table.send_to(cx, peer_a, &target, b"p3")))
+                .await
+                .unwrap();
+            assert_eq!(table.sessions[&peer_a].generation, 1);
             assert_ne!(
-                manager.sessions[&peer_a]
+                table.sessions[&peer_a]
                     .upstream
                     .local_addr()
                     .unwrap()
@@ -506,21 +552,21 @@ mod tests {
             );
 
             // Periodic sweep evicts peer_b whose generation is still 0, even though it isn't idle.
-            manager.sweep(now, IDLE_TIMEOUT);
-            assert!(manager.sessions.contains_key(&peer_a));
-            assert!(!manager.sessions.contains_key(&peer_b));
+            table.sweep(now, consts::UDP_IDLE_TIMEOUT);
+            assert!(table.sessions.contains_key(&peer_a));
+            assert!(!table.sessions.contains_key(&peer_b));
         });
     }
 
     #[test]
-    fn session_manager_evicts_least_recently_active_when_at_capacity() {
+    fn session_table_evicts_least_recently_active_when_at_capacity() {
         awak::block_on(async {
             let server_sock = bind_udp((Ipv4Addr::LOCALHOST, 0).into()).unwrap();
             let server_addr = server_sock.local_addr().unwrap();
             let local_sock = bind_udp((Ipv4Addr::LOCALHOST, 0).into()).unwrap();
             let downstream = Arc::new(Socks5Downstream(local_sock));
             let key = Key::new(Method::Blake3Aes128Gcm, "cCOgj5XnbkAoGKhaT/qBqA==").unwrap();
-            let mut manager = SessionManager::new(
+            let mut table = SessionTable::new(
                 Dialer::with_connector(server_addr, key, Connector::direct()),
                 downstream,
             );
@@ -530,23 +576,23 @@ mod tests {
             let peer2: SocketAddr = (Ipv4Addr::LOCALHOST, 42002).into();
             let target = Address::Socket((Ipv4Addr::LOCALHOST, 53).into());
 
-            std::future::poll_fn(|cx| Poll::Ready(manager.poll_send_to(cx, peer1, &target, b"1")))
+            std::future::poll_fn(|cx| Poll::Ready(table.send_to(cx, peer1, &target, b"1")))
                 .await
                 .unwrap();
-            std::future::poll_fn(|cx| Poll::Ready(manager.poll_send_to(cx, peer2, &target, b"2")))
+            std::future::poll_fn(|cx| Poll::Ready(table.send_to(cx, peer2, &target, b"2")))
                 .await
                 .unwrap();
-            manager.sessions[&peer1].last_active.update(t0);
-            manager.sessions[&peer2]
+            table.sessions[&peer1].last_active.update(t0);
+            table.sessions[&peer2]
                 .last_active
                 .update(t0 + Duration::from_secs(1));
-            manager.stalled.insert(peer1);
+            table.stalled.insert(peer1);
 
-            manager.evict_lru();
-            assert_eq!(manager.sessions.len(), 1);
-            assert!(!manager.sessions.contains_key(&peer1));
-            assert!(!manager.stalled.contains(&peer1));
-            assert!(manager.sessions.contains_key(&peer2));
+            table.evict_lru();
+            assert_eq!(table.sessions.len(), 1);
+            assert!(!table.sessions.contains_key(&peer1));
+            assert!(!table.stalled.contains(&peer1));
+            assert!(table.sessions.contains_key(&peer2));
         });
     }
 
@@ -569,33 +615,33 @@ mod tests {
 
             let target = Address::Socket((Ipv4Addr::LOCALHOST, 5353).into());
             let mut session = relay
-                .manager
+                .sessions
                 .dialer
-                .connect(relay.manager.downstream.clone(), peer_addr)
+                .connect(relay.sessions.downstream.clone(), peer_addr)
                 .unwrap();
             let mut wire = Vec::new();
-            for seq in 0..MAX_PENDING_PACKETS as u16 {
+            for seq in 0..consts::MAX_PENDING_PACKETS as u16 {
                 session
                     .sealer
                     .seal(&target, &seq.to_be_bytes(), &mut wire)
                     .unwrap();
                 session.pending.push_back(Bytes::copy_from_slice(&wire));
             }
-            relay.manager.sessions.insert(peer_addr, session);
-            relay.manager.stalled.insert(peer_addr);
+            relay.sessions.sessions.insert(peer_addr, session);
+            relay.sessions.stalled.insert(peer_addr);
 
             let relay_task = awak::spawn(relay);
 
             let mut frame = Vec::new();
             socks5::encode(
                 &target,
-                &(MAX_PENDING_PACKETS as u16).to_be_bytes(),
+                &(consts::MAX_PENDING_PACKETS as u16).to_be_bytes(),
                 &mut frame,
             );
             peer_sock.send_to(&frame, local_addr).await.unwrap();
 
             let mut buf = [0u8; 256];
-            for expected in 0..=MAX_PENDING_PACKETS as u16 {
+            for expected in 0..=consts::MAX_PENDING_PACKETS as u16 {
                 let (n, _) =
                     awak::time::timeout(Duration::from_secs(1), server_sock.recv_from(&mut buf))
                         .await
@@ -631,13 +677,15 @@ mod tests {
             let mut send_buf = Vec::new();
 
             // 1) Direct path: arm ECONNREFUSED while port is closed, rebind, then send directly.
-            std::future::poll_fn(|cx| session.poll_send(cx, &target, b"dropped-1", &mut send_buf))
-                .await
-                .unwrap();
+            std::future::poll_fn(|cx| {
+                session.poll_send_to(cx, &target, b"dropped-1", &mut send_buf)
+            })
+            .await
+            .unwrap();
             // Let the closed-port ICMP error be delivered before rebinding the server port.
             awak::time::delay_for(Duration::from_millis(20)).await;
             let server_sock = bind_udp(server_addr).unwrap();
-            std::future::poll_fn(|cx| session.poll_send(cx, &target, b"direct", &mut send_buf))
+            std::future::poll_fn(|cx| session.poll_send_to(cx, &target, b"direct", &mut send_buf))
                 .await
                 .unwrap();
 
@@ -652,9 +700,11 @@ mod tests {
             drop(server_sock);
 
             // 2) Queued flush path: arm ECONNREFUSED again, rebind, then flush queued packet.
-            std::future::poll_fn(|cx| session.poll_send(cx, &target, b"dropped-2", &mut send_buf))
-                .await
-                .unwrap();
+            std::future::poll_fn(|cx| {
+                session.poll_send_to(cx, &target, b"dropped-2", &mut send_buf)
+            })
+            .await
+            .unwrap();
             // Same as above: ensure the queued flush path observes ECONNREFUSED.
             awak::time::delay_for(Duration::from_millis(20)).await;
             let server_sock = bind_udp(server_addr).unwrap();
@@ -674,6 +724,99 @@ mod tests {
                     .unwrap();
             let (_, _, plain) = server_codec.open(&mut buf[..n], Instant::now()).unwrap();
             assert_eq!(plain, b"queued");
+        });
+    }
+
+    #[test]
+    fn reply_task_handles_backpressure_slow_path() {
+        use std::sync::Mutex;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct MockDownstream {
+            stall_once: AtomicBool,
+            delivered: Mutex<Vec<Vec<u8>>>,
+        }
+
+        impl Downstream for MockDownstream {
+            fn poll_send_to(
+                &self,
+                _cx: &mut Context,
+                _key: SocketAddr,
+                source: &Address,
+                payload: &[u8],
+                send_buf: &mut Vec<u8>,
+            ) -> Poll<io::Result<()>> {
+                socks5::encode(source, payload, send_buf);
+                if self.stall_once.swap(false, Ordering::AcqRel) {
+                    Poll::Pending
+                } else {
+                    self.delivered.lock().unwrap().push(send_buf.clone());
+                    Poll::Ready(Ok(()))
+                }
+            }
+
+            async fn send_encoded(&self, _key: SocketAddr, packet: &[u8]) -> io::Result<()> {
+                awak::time::delay_for(Duration::from_millis(5)).await;
+                self.delivered.lock().unwrap().push(packet.to_vec());
+                Ok(())
+            }
+        }
+
+        awak::block_on(async {
+            let server_sock = bind_udp((Ipv4Addr::LOCALHOST, 0).into()).unwrap();
+            let server_addr = server_sock.local_addr().unwrap();
+            let downstream = Arc::new(MockDownstream {
+                stall_once: AtomicBool::new(true),
+                delivered: Mutex::new(Vec::new()),
+            });
+            let peer_addr: SocketAddr = (Ipv4Addr::LOCALHOST, 43001).into();
+            let key = Key::new(Method::Blake3Aes128Gcm, "cCOgj5XnbkAoGKhaT/qBqA==").unwrap();
+            let mut server_codec = super::super::Codec::new(key.clone()).unwrap();
+            let target = Address::Socket((Ipv4Addr::LOCALHOST, 5353).into());
+
+            let mut session = Dialer::with_connector(server_addr, key, Connector::direct())
+                .connect(Arc::clone(&downstream), peer_addr)
+                .unwrap();
+
+            let mut wire = Vec::new();
+            std::future::poll_fn(|cx| session.poll_send_to(cx, &target, b"hello", &mut wire))
+                .await
+                .unwrap();
+
+            let mut rx = [0u8; 256];
+            let (n, client_ep) =
+                awak::time::timeout(Duration::from_secs(1), server_sock.recv_from(&mut rx))
+                    .await
+                    .unwrap()
+                    .unwrap();
+            let (_, sid, _) = server_codec.open(&mut rx[..n], Instant::now()).unwrap();
+            let sealer = server_codec.sealer(sid).unwrap();
+
+            for reply_payload in [&b"reply-slow"[..], &b"reply-fast"[..]] {
+                sealer.seal(&target, reply_payload, &mut wire).unwrap();
+                server_sock.send_to(&wire, client_ep).await.unwrap();
+                awak::time::delay_for(Duration::from_millis(15)).await;
+            }
+
+            let deadline = Instant::now() + Duration::from_secs(1);
+            loop {
+                let count = downstream.delivered.lock().unwrap().len();
+                if count == 2 {
+                    break;
+                }
+                assert!(Instant::now() < deadline, "timed out waiting for replies");
+                awak::time::delay_for(Duration::from_millis(5)).await;
+            }
+
+            let delivered = downstream.delivered.lock().unwrap();
+            assert_eq!(
+                socks5::decode(&delivered[0]).unwrap(),
+                (target.clone(), &b"reply-slow"[..])
+            );
+            assert_eq!(
+                socks5::decode(&delivered[1]).unwrap(),
+                (target, &b"reply-fast"[..])
+            );
         });
     }
 }

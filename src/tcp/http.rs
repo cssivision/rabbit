@@ -1,5 +1,4 @@
 use std::io;
-use std::time::Duration;
 
 use awak::net::TcpStream;
 use awak::util::IdleTimeout;
@@ -17,11 +16,9 @@ use hyper::{HeaderMap, Method, Request, Response, StatusCode};
 use hyper_rt::{HyperIo, HyperTimer};
 
 use super::client::Dialer;
-use super::{COPY_BUFFER_SIZE, tunnel};
+use super::tunnel;
 use crate::addr::Address;
-use crate::{CHECK_INTERVAL, IDLE_TIMEOUT};
-
-const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(10);
+use crate::consts;
 
 pub(super) async fn serve(socket: TcpStream, dialer: Dialer) -> io::Result<()> {
     let proxy = HttpProxy { dialer };
@@ -31,11 +28,11 @@ pub(super) async fn serve(socket: TcpStream, dialer: Dialer) -> io::Result<()> {
         .preserve_header_case(true)
         .title_case_headers(true)
         .timer(HyperTimer::new())
-        .header_read_timeout(HEADER_READ_TIMEOUT)
+        .header_read_timeout(consts::HTTP_HEADER_READ_TIMEOUT)
         .serve_connection(HyperIo::new(socket), service)
         .with_upgrades();
 
-    IdleTimeout::new(conn, IDLE_TIMEOUT, CHECK_INTERVAL)
+    IdleTimeout::new(conn, consts::TCP_IDLE_TIMEOUT, consts::CHECK_INTERVAL)
         .await?
         .map_err(io::Error::other)
 }
@@ -72,12 +69,13 @@ impl HttpProxy {
             Err(e) => return io_error_response(&e),
         };
 
+        let buf_size = self.dialer.max_payload_len();
         awak::spawn(async move {
             match hyper::upgrade::on(req).await {
                 Ok(upgraded) => {
                     let mut client = HyperIo::new(upgraded);
                     let mut upstream = upstream;
-                    if let Err(e) = tunnel(&mut client, &mut upstream, COPY_BUFFER_SIZE).await {
+                    if let Err(e) = tunnel(&mut client, &mut upstream, buf_size).await {
                         log::debug!("CONNECT tunnel closed: {}", e);
                     }
                 }
@@ -118,7 +116,9 @@ impl HttpProxy {
         };
 
         awak::spawn(async move {
-            match IdleTimeout::new(connection, IDLE_TIMEOUT, CHECK_INTERVAL).await {
+            match IdleTimeout::new(connection, consts::TCP_IDLE_TIMEOUT, consts::CHECK_INTERVAL)
+                .await
+            {
                 Ok(Ok(())) => {}
                 Ok(Err(e)) => log::debug!("upstream connection closed: {}", e),
                 Err(_) => log::debug!("upstream connection idle timed out"),
@@ -304,14 +304,13 @@ mod tests {
             let ss_key = key.clone();
             let _ss_task = awak::spawn(async move {
                 let (mut sock, _) = ss_listener.accept().await.unwrap();
-                let mut stream =
-                    crate::tcp::CryptoStream::server_with_filter(ss_key, &mut sock, None);
+                let mut stream = crate::tcp::CryptoStream::server(ss_key, &mut sock, None);
                 let target = crate::tcp::read_target_header(&mut stream, false)
                     .await
                     .unwrap();
                 let addr = target.resolve().await.unwrap();
                 let mut up = TcpStream::connect(addr).await.unwrap();
-                let _ = tunnel(&mut up, &mut stream, COPY_BUFFER_SIZE).await;
+                let _ = tunnel(&mut up, &mut stream, consts::COPY_BUF_SIZE).await;
             });
 
             let origin = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))

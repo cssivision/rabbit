@@ -1,6 +1,5 @@
 use std::io;
 use std::net::SocketAddr;
-use std::time::Duration;
 
 use awak::net::{TcpListener, TcpStream};
 use awak::time::timeout;
@@ -8,10 +7,8 @@ use awak::time::timeout;
 use super::{CryptoStream, http, is_transient_accept_error, socks5, write_target_header};
 use crate::addr::Address;
 use crate::cipher::Key;
+use crate::consts;
 use crate::net::{Connector, bind_tcp};
-
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(1);
-const FIRST_BYTE_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub(crate) async fn serve(
     local_addr: SocketAddr,
@@ -31,6 +28,10 @@ pub(crate) struct Dialer {
 }
 
 impl Dialer {
+    pub(crate) fn new(server_addr: SocketAddr, key: Key) -> Self {
+        Self::with_connector(server_addr, key, Connector::direct())
+    }
+
     pub(crate) fn with_connector(server_addr: SocketAddr, key: Key, connector: Connector) -> Self {
         Self {
             server_addr,
@@ -45,7 +46,7 @@ impl Dialer {
 
     pub(crate) async fn connect(&self, target: &Address) -> io::Result<CryptoStream<TcpStream>> {
         let socket = timeout(
-            CONNECT_TIMEOUT,
+            consts::TCP_CONNECT_TIMEOUT,
             self.connector.connect_tcp(self.server_addr),
         )
         .await??;
@@ -89,7 +90,7 @@ impl Relay {
             let dialer = self.dialer.clone();
             let udp_addr = self.udp_addr;
             awak::spawn(async move {
-                if let Err(e) = Self::tunnel(socket, dialer, udp_addr).await {
+                if let Err(e) = Self::serve_conn(socket, dialer, udp_addr).await {
                     log::error!("failed to proxy; error={e}");
                 }
             })
@@ -97,13 +98,13 @@ impl Relay {
         }
     }
 
-    async fn tunnel(
+    async fn serve_conn(
         socket: TcpStream,
         dialer: Dialer,
         udp_addr: Option<SocketAddr>,
     ) -> io::Result<()> {
         let mut first = [0u8; 1];
-        let peeked = timeout(FIRST_BYTE_TIMEOUT, socket.peek(&mut first)).await??;
+        let peeked = timeout(consts::TCP_FIRST_BYTE_TIMEOUT, socket.peek(&mut first)).await??;
         if peeked == 0 {
             return Err(io::Error::new(
                 io::ErrorKind::UnexpectedEof,
@@ -111,7 +112,7 @@ impl Relay {
             ));
         }
 
-        if first[0] == socks5::VERSION {
+        if first[0] == consts::SOCKS5_VERSION {
             socks5::serve(socket, dialer, udp_addr).await
         } else {
             http::serve(socket, dialer).await

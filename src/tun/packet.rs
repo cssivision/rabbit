@@ -1,14 +1,14 @@
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
-use smoltcp::phy::ChecksumCapabilities;
+use smoltcp::phy::{Checksum, ChecksumCapabilities};
 use smoltcp::wire::{
     Icmpv4DstUnreachable, Icmpv4Packet, Icmpv4Repr, Icmpv6DstUnreachable, Icmpv6Packet, Icmpv6Repr,
     IpAddress, IpProtocol, Ipv4Packet, Ipv4Repr, Ipv6Packet, Ipv6Repr, TcpPacket, UdpPacket,
     UdpRepr,
 };
 
-const DEFAULT_HOP_LIMIT: u8 = 64;
+use crate::consts;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(super) struct FlowKey {
@@ -70,7 +70,7 @@ impl<'a> Datagram<'a> {
                     dst_addr: *d4.ip(),
                     next_header: IpProtocol::Udp,
                     payload_len: udp_len,
-                    hop_limit: DEFAULT_HOP_LIMIT,
+                    hop_limit: consts::DEFAULT_HOP_LIMIT,
                 };
                 let total = ip_repr.buffer_len() + udp_len;
                 if total > usize::from(u16::MAX) {
@@ -100,7 +100,7 @@ impl<'a> Datagram<'a> {
                     dst_addr: *d6.ip(),
                     next_header: IpProtocol::Udp,
                     payload_len: udp_len,
-                    hop_limit: DEFAULT_HOP_LIMIT,
+                    hop_limit: consts::DEFAULT_HOP_LIMIT,
                 };
                 let total = ip_repr.buffer_len() + udp_len;
                 out.clear();
@@ -136,7 +136,9 @@ fn try_parse<'a>(pkt: &'a [u8], v4_broadcast: Option<Ipv4Addr>) -> Option<Packet
             }
             let unfragmented = !ip.more_frags() && ip.frag_offset() == 0;
             match ip.next_header() {
-                IpProtocol::Udp if unfragmented => parse_udp_v4(pkt, &ip).map(Packet::Udp),
+                IpProtocol::Udp if unfragmented => {
+                    parse_udp(pkt, ip.payload(), IpAddr::V4(src), IpAddr::V4(dst)).map(Packet::Udp)
+                }
                 IpProtocol::Tcp => Some(Packet::TcpOrIcmp {
                     syn: unfragmented
                         .then(|| extract_tcp_syn(ip.payload(), IpAddr::V4(src), IpAddr::V4(dst)))
@@ -153,7 +155,9 @@ fn try_parse<'a>(pkt: &'a [u8], v4_broadcast: Option<Ipv4Addr>) -> Option<Packet
                 return None;
             }
             match ip.next_header() {
-                IpProtocol::Udp => parse_udp_v6(pkt, &ip).map(Packet::Udp),
+                IpProtocol::Udp => {
+                    parse_udp(pkt, ip.payload(), IpAddr::V6(src), IpAddr::V6(dst)).map(Packet::Udp)
+                }
                 IpProtocol::Tcp => Some(Packet::TcpOrIcmp {
                     syn: extract_tcp_syn(ip.payload(), IpAddr::V6(src), IpAddr::V6(dst)),
                 }),
@@ -165,33 +169,23 @@ fn try_parse<'a>(pkt: &'a [u8], v4_broadcast: Option<Ipv4Addr>) -> Option<Packet
     }
 }
 
-fn parse_udp_v4<'a>(raw: &'a [u8], ip: &Ipv4Packet<&'a [u8]>) -> Option<Datagram<'a>> {
-    let caps = ChecksumCapabilities::default();
-    let ip_repr = Ipv4Repr::parse(ip, &caps).ok()?;
-    let udp_pkt = UdpPacket::new_checked(ip.payload()).ok()?;
-    let src_ip = IpAddress::Ipv4(ip_repr.src_addr);
-    let dst_ip = IpAddress::Ipv4(ip_repr.dst_addr);
-    let udp_repr = UdpRepr::parse(&udp_pkt, &src_ip, &dst_ip, &caps).ok()?;
-    Some(Datagram {
-        raw,
-        src: SocketAddr::from((ip_repr.src_addr, udp_repr.src_port)),
-        dst: SocketAddr::from((ip_repr.dst_addr, udp_repr.dst_port)),
-        payload: udp_pkt.payload(),
-    })
-}
+fn parse_udp<'a>(
+    raw: &'a [u8],
+    l4: &'a [u8],
+    src_ip: IpAddr,
+    dst_ip: IpAddr,
+) -> Option<Datagram<'a>> {
+    const UDP_HEADER_LEN: u16 = 8;
 
-fn parse_udp_v6<'a>(raw: &'a [u8], ip: &Ipv6Packet<&'a [u8]>) -> Option<Datagram<'a>> {
-    let caps = ChecksumCapabilities::default();
-    let ip_repr = Ipv6Repr::parse(ip).ok()?;
-    let udp_pkt = UdpPacket::new_checked(ip.payload()).ok()?;
-    let src_ip = IpAddress::Ipv6(ip_repr.src_addr);
-    let dst_ip = IpAddress::Ipv6(ip_repr.dst_addr);
-    let udp_repr = UdpRepr::parse(&udp_pkt, &src_ip, &dst_ip, &caps).ok()?;
+    let udp = UdpPacket::new_checked(l4).ok()?;
+    if udp.len() < UDP_HEADER_LEN || udp.dst_port() == 0 {
+        return None;
+    }
     Some(Datagram {
         raw,
-        src: SocketAddr::from((ip_repr.src_addr, udp_repr.src_port)),
-        dst: SocketAddr::from((ip_repr.dst_addr, udp_repr.dst_port)),
-        payload: udp_pkt.payload(),
+        src: SocketAddr::new(src_ip, udp.src_port()),
+        dst: SocketAddr::new(dst_ip, udp.dst_port()),
+        payload: udp.payload(),
     })
 }
 
@@ -200,7 +194,8 @@ pub(super) fn encode_icmp_unreachable(orig_pkt: &[u8], out: &mut Vec<u8>) -> boo
 }
 
 fn try_encode_icmp_unreachable(orig_pkt: &[u8], out: &mut Vec<u8>) -> Option<()> {
-    let caps = ChecksumCapabilities::default();
+    let mut caps = ChecksumCapabilities::default();
+    caps.ipv4 = Checksum::Tx;
     match orig_pkt.first()? >> 4 {
         4 => {
             let orig_ip = Ipv4Packet::new_checked(orig_pkt).ok()?;
@@ -216,7 +211,7 @@ fn try_encode_icmp_unreachable(orig_pkt: &[u8], out: &mut Vec<u8>) -> Option<()>
                 dst_addr: orig_repr.src_addr,
                 next_header: IpProtocol::Icmp,
                 payload_len: icmp_repr.buffer_len(),
-                hop_limit: DEFAULT_HOP_LIMIT,
+                hop_limit: consts::DEFAULT_HOP_LIMIT,
             };
             out.clear();
             out.resize(outer_ip.buffer_len() + icmp_repr.buffer_len(), 0);
@@ -240,7 +235,7 @@ fn try_encode_icmp_unreachable(orig_pkt: &[u8], out: &mut Vec<u8>) -> Option<()>
                 dst_addr: orig_repr.src_addr,
                 next_header: IpProtocol::Icmpv6,
                 payload_len: icmp_repr.buffer_len(),
-                hop_limit: DEFAULT_HOP_LIMIT,
+                hop_limit: consts::DEFAULT_HOP_LIMIT,
             };
             out.clear();
             out.resize(outer_ip.buffer_len() + icmp_repr.buffer_len(), 0);
@@ -288,4 +283,38 @@ fn extract_tcp_syn(l4: &[u8], src_ip: IpAddr, dst_ip: IpAddr) -> Option<FlowKey>
         src: SocketAddr::new(src_ip, tcp.src_port()),
         dst: SocketAddr::new(dst_ip, tcp.dst_port()),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_udp_accepts_tx_unverified_and_rejects_invalid_headers() {
+        let mut pkt = Vec::new();
+        let src4 = SocketAddr::from((Ipv4Addr::new(198, 18, 0, 1), 50_000));
+        let dst4 = SocketAddr::from((Ipv4Addr::new(198, 18, 0, 2), 53));
+        Datagram::encode(src4, dst4, b"ping", &mut pkt).unwrap();
+        // Zero IPv4 & UDP checksums as seen on local in-memory `utun` interfaces.
+        pkt[10..12].fill(0);
+        pkt[26..28].fill(0);
+        match Packet::parse(&pkt, None) {
+            Packet::Udp(dgram) => {
+                assert_eq!(dgram.src, src4);
+                assert_eq!(dgram.dst, dst4);
+                assert_eq!(dgram.payload, b"ping");
+            }
+            _ => panic!("expected valid UDP datagram"),
+        }
+
+        // Malformed UDP length (< 8) must be dropped without panicking.
+        let mut short_len = pkt.clone();
+        short_len[24..26].copy_from_slice(&4u16.to_be_bytes());
+        assert!(matches!(Packet::parse(&short_len, None), Packet::Drop));
+
+        // Destination port 0 must be dropped symmetrically with TCP SYN.
+        let mut zero_port = pkt;
+        zero_port[22..24].fill(0);
+        assert!(matches!(Packet::parse(&zero_port, None), Packet::Drop));
+    }
 }

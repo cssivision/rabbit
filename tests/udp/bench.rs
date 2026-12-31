@@ -1,7 +1,3 @@
-#[path = "../support/bench.rs"]
-mod bench_support;
-#[path = "../support/rabbit.rs"]
-mod rabbit_proc;
 #[path = "../support/mod.rs"]
 mod support;
 
@@ -11,17 +7,17 @@ use std::os::fd::AsRawFd;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use bench_support::{
-    Metrics, Report, arguments, invalid, list, percentiles, process_metrics, string_list, value,
-};
 use getopts::Options;
 use rabbit::addr::Address;
 use rabbit::cipher::Method;
-use rabbit_proc::RabbitProc;
 use socket2::SockRef;
+use support::bench::{
+    MIB, Metrics, Report, arguments, invalid, list, percentiles, process_metrics, string_list,
+    value,
+};
+use support::rabbit::RabbitProc;
 use support::{LOOPBACK, UdpEcho, method_name, parse_methods, socks5_udp_pack, socks5_udp_unpack};
 
-const MIB: f64 = (1024 * 1024) as f64;
 const SOCKET_BUF: usize = 4 * 1024 * 1024;
 const RECV_BUF: usize = 65_536;
 
@@ -284,7 +280,7 @@ fn workload(
     result.extend([
         ("sent_pps", sent / elapsed),
         ("echo_pps", echoed / elapsed),
-        ("mib_s", echoed * size as f64 / MIB / elapsed),
+        ("mib_s", echoed * size as f64 / MIB as f64 / elapsed),
         ("loss_pct", (sent - echoed) * 100.0 / sent),
     ]);
     Ok(result)

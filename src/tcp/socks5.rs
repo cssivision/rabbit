@@ -1,6 +1,5 @@
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr};
-use std::time::Duration;
 
 use awak::net::TcpStream;
 use awak::time::timeout;
@@ -9,15 +8,7 @@ use futures_util::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use super::client::Dialer;
 use super::tunnel;
 use crate::addr::Address;
-
-pub(super) const VERSION: u8 = 5;
-
-const METH_NO_AUTH: u8 = 0;
-const CMD_CONNECT: u8 = 1;
-const CMD_UDP_ASSOCIATE: u8 = 3;
-const REPLY_SUCCESS: u8 = 0;
-const REPLY_CMD_NOT_SUPPORTED: u8 = 7;
-const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(3);
+use crate::consts;
 
 enum Command {
     Connect(Address),
@@ -57,10 +48,10 @@ async fn handshake<S>(conn: &mut S, local_udp: Option<SocketAddr>) -> io::Result
 where
     S: AsyncRead + AsyncWrite + Unpin + ?Sized,
 {
-    timeout(HANDSHAKE_TIMEOUT, async move {
+    timeout(consts::SOCKS5_HANDSHAKE_TIMEOUT, async move {
         let mut greeting = [0u8; 2];
         conn.read_exact(&mut greeting).await?;
-        if greeting[0] != VERSION {
+        if greeting[0] != consts::SOCKS5_VERSION {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "unsupported socks version",
@@ -69,11 +60,12 @@ where
 
         let mut methods = vec![0u8; greeting[1] as usize];
         conn.read_exact(&mut methods).await?;
-        conn.write_all(&[VERSION, METH_NO_AUTH]).await?;
+        conn.write_all(&[consts::SOCKS5_VERSION, consts::SOCKS5_AUTH_NONE])
+            .await?;
 
         let mut req_head = [0u8; 3];
         conn.read_exact(&mut req_head).await?;
-        if req_head[0] != VERSION {
+        if req_head[0] != consts::SOCKS5_VERSION {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "invalid socks5 request version",
@@ -83,17 +75,21 @@ where
         let (raw_addr, target) = Address::read(conn).await?;
 
         match req_head[1] {
-            CMD_CONNECT => {
+            consts::SOCKS5_CMD_CONNECT => {
                 let mut resp = Vec::with_capacity(3 + raw_addr.len());
-                resp.extend_from_slice(&[VERSION, REPLY_SUCCESS, 0x00]);
+                resp.extend_from_slice(&[
+                    consts::SOCKS5_VERSION,
+                    consts::SOCKS5_REPLY_SUCCESS,
+                    0x00,
+                ]);
                 resp.extend_from_slice(&raw_addr);
                 conn.write_all(&resp).await?;
                 conn.flush().await?;
                 Ok(Command::Connect(target))
             }
-            CMD_UDP_ASSOCIATE => {
+            consts::SOCKS5_CMD_UDP_ASSOCIATE => {
                 let Some(bind_addr) = local_udp else {
-                    write_error_reply(conn, REPLY_CMD_NOT_SUPPORTED).await?;
+                    write_error_reply(conn, consts::SOCKS5_REPLY_CMD_NOT_SUPPORTED).await?;
                     return Err(io::Error::new(
                         io::ErrorKind::Unsupported,
                         "socks5 UDP associate is not enabled on this listener",
@@ -101,14 +97,18 @@ where
                 };
                 let bnd = Address::Socket(bind_addr);
                 let mut resp = Vec::with_capacity(3 + bnd.encoded_len());
-                resp.extend_from_slice(&[VERSION, REPLY_SUCCESS, 0x00]);
+                resp.extend_from_slice(&[
+                    consts::SOCKS5_VERSION,
+                    consts::SOCKS5_REPLY_SUCCESS,
+                    0x00,
+                ]);
                 bnd.encode(&mut resp);
                 conn.write_all(&resp).await?;
                 conn.flush().await?;
                 Ok(Command::UdpAssociate)
             }
             cmd => {
-                write_error_reply(conn, REPLY_CMD_NOT_SUPPORTED).await?;
+                write_error_reply(conn, consts::SOCKS5_REPLY_CMD_NOT_SUPPORTED).await?;
                 Err(io::Error::new(
                     io::ErrorKind::Unsupported,
                     format!("unsupported socks5 command {cmd:#x}"),
@@ -123,7 +123,7 @@ async fn write_error_reply<S>(conn: &mut S, rep: u8) -> io::Result<()>
 where
     S: AsyncWrite + Unpin + ?Sized,
 {
-    conn.write_all(&[VERSION, rep, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+    conn.write_all(&[consts::SOCKS5_VERSION, rep, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
         .await?;
     conn.flush().await
 }

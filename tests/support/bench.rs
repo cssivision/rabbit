@@ -2,11 +2,18 @@
 
 use std::collections::BTreeMap;
 use std::fmt::Display;
-use std::io;
+use std::io::{self, Read, Write};
+use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::str::FromStr;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, mpsc};
+use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use getopts::{Matches, Options};
+
+pub const MIB: usize = 1024 * 1024;
+const TCP_IO_TIMEOUT: Duration = Duration::from_secs(20);
 
 pub type Metrics = BTreeMap<&'static str, f64>;
 
@@ -248,4 +255,197 @@ pub fn process_metrics(pid: u32) -> Option<ProcessMetrics> {
         rss_mib: rss * page as f64 / (1024.0 * 1024.0),
         fds: std::fs::read_dir(format!("{proc}/fd")).ok()?.count(),
     })
+}
+
+pub fn pattern_block() -> &'static [u8] {
+    static BLOCK: OnceLock<Vec<u8>> = OnceLock::new();
+    BLOCK.get_or_init(|| {
+        (0..MIB)
+            .map(|i| ((i.wrapping_mul(131).wrapping_add(17)) & 0xff) as u8)
+            .collect()
+    })
+}
+
+#[derive(Clone, Copy)]
+pub enum Direction {
+    Upload,
+    Download,
+    Duplex,
+}
+
+impl Direction {
+    pub fn tag(self) -> u8 {
+        match self {
+            Self::Upload => b'U',
+            Self::Download => b'D',
+            Self::Duplex => b'B',
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Upload => "upload",
+            Self::Download => "download",
+            Self::Duplex => "duplex",
+        }
+    }
+}
+
+pub fn configure_tcp(socket: &TcpStream, timeout: Duration) -> io::Result<()> {
+    socket.set_nodelay(true)?;
+    socket.set_read_timeout(Some(timeout))?;
+    socket.set_write_timeout(Some(timeout))
+}
+
+pub fn check_tcp_reply<const N: usize>(
+    socket: &mut TcpStream,
+    expected: &[u8; N],
+) -> io::Result<()> {
+    let mut actual = [0; N];
+    socket.read_exact(&mut actual)?;
+    if &actual != expected {
+        return Err(io::Error::other(format!(
+            "unexpected TCP reply: {actual:?}"
+        )));
+    }
+    Ok(())
+}
+
+pub fn send_tcp_body(socket: &mut TcpStream, size: usize) -> io::Result<()> {
+    let block = pattern_block();
+    for _ in 0..size / block.len() {
+        socket.write_all(block)?;
+    }
+    socket.write_all(&block[..size % block.len()])
+}
+
+pub fn read_and_verify_tcp_body(socket: &mut TcpStream, mut size: usize) -> io::Result<()> {
+    let block = pattern_block();
+    let mut buf = vec![0u8; size.min(64 * 1024)];
+    let mut offset = 0usize;
+    while size > 0 {
+        let block_rem = block.len() - offset;
+        let chunk = size.min(buf.len()).min(block_rem);
+        socket.read_exact(&mut buf[..chunk])?;
+        if buf[..chunk] != block[offset..offset + chunk] {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "TCP bulk payload verification failed",
+            ));
+        }
+        size -= chunk;
+        offset = (offset + chunk) % block.len();
+    }
+    Ok(())
+}
+
+fn upstream_tcp_session(mut socket: TcpStream) -> io::Result<()> {
+    configure_tcp(&socket, TCP_IO_TIMEOUT)?;
+    let mut mode = [0; 1];
+    socket.read_exact(&mut mode)?;
+    if mode == *b"E" {
+        let mut buf = [0; 65_536];
+        loop {
+            let n = socket.read(&mut buf)?;
+            if n == 0 {
+                return Ok(());
+            }
+            socket.write_all(&buf[..n])?;
+        }
+    }
+    let mut bytes = [0; 8];
+    socket.read_exact(&mut bytes)?;
+    let size = usize::try_from(u64::from_be_bytes(bytes)).map_err(invalid)?;
+    socket.write_all(b"R")?;
+    match mode[0] {
+        b'U' => read_and_verify_tcp_body(&mut socket, size)?,
+        b'D' => {
+            check_tcp_reply(&mut socket, b"G")?;
+            send_tcp_body(&mut socket, size)?;
+        }
+        b'B' => {
+            check_tcp_reply(&mut socket, b"G")?;
+            let mut writer = socket.try_clone()?;
+            thread::scope(|scope| -> io::Result<()> {
+                let send_task = scope.spawn(move || send_tcp_body(&mut writer, size));
+                read_and_verify_tcp_body(&mut socket, size)?;
+                send_task
+                    .join()
+                    .map_err(|_| io::Error::other("upstream duplex writer panicked"))?
+            })?;
+        }
+        _ => return Err(invalid("unexpected TCP test mode")),
+    }
+    socket.write_all(b"K")
+}
+
+/// Threaded loopback TCP benchmark server speaking `[mode: 1B][size: 8B] -> 'R' -> 'G' -> body -> 'K'`.
+pub struct TcpUpstream {
+    pub addr: SocketAddr,
+    stop: Arc<AtomicBool>,
+    accept: Option<JoinHandle<()>>,
+}
+
+impl TcpUpstream {
+    pub fn start(workers: usize) -> io::Result<Self> {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+        let addr = listener.local_addr()?;
+        let stop = Arc::new(AtomicBool::new(false));
+        let stopped = stop.clone();
+        let accept = thread::spawn(move || {
+            let (tx, rx) = mpsc::sync_channel(workers);
+            let rx = Mutex::new(rx);
+            thread::scope(|scope| {
+                for _ in 0..workers {
+                    scope.spawn(|| {
+                        loop {
+                            let next = rx.lock().unwrap().recv();
+                            let Ok(socket) = next else { break };
+                            if let Err(e) = upstream_tcp_session(socket)
+                                && !matches!(
+                                    e.kind(),
+                                    io::ErrorKind::UnexpectedEof | io::ErrorKind::ConnectionReset
+                                )
+                            {
+                                eprintln!("TCP upstream: {e}");
+                            }
+                        }
+                    });
+                }
+                for result in listener.incoming() {
+                    if stopped.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    match result {
+                        Ok(socket) => {
+                            if tx.send(socket).is_err() {
+                                break;
+                            }
+                        }
+                        Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                        Err(e) => {
+                            eprintln!("TCP upstream accept: {e}");
+                            break;
+                        }
+                    }
+                }
+                drop(tx);
+            });
+        });
+        Ok(Self {
+            addr,
+            stop,
+            accept: Some(accept),
+        })
+    }
+}
+
+impl Drop for TcpUpstream {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        let _ = TcpStream::connect_timeout(&self.addr, Duration::from_secs(1));
+        if let Some(handle) = self.accept.take() {
+            let _ = handle.join();
+        }
+    }
 }

@@ -7,34 +7,23 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker, ready};
 use std::time::{Duration, Instant};
 
+use awak::Task;
 use awak::time::{Delay, delay_for, timeout};
+use futures_util::future::join_all;
 use futures_util::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use smoltcp::iface::{Config as IfaceConfig, Interface, SocketHandle, SocketSet};
-use smoltcp::phy::{Device, DeviceCapabilities, Medium, RxToken, TxToken};
+use smoltcp::phy::{Checksum, Device as PhyDevice, DeviceCapabilities, Medium, RxToken, TxToken};
 use smoltcp::socket::tcp::{self as smol_tcp, SocketBuffer};
 use smoltcp::time::{Duration as SmolDuration, Instant as SmolInstant};
 use smoltcp::wire::{HardwareAddress, IpCidr, IpListenEndpoint, Ipv4Cidr, Ipv6Cidr};
 
-use super::device::TunDevice;
+use super::device::Device;
 use super::packet::{FlowKey, to_smol_ip};
 use super::router::{Route, RoutePlan, Router};
+use crate::consts;
 use crate::net::Connector;
 use crate::tcp;
 use crate::tcp::client::Dialer;
-
-const MAX_TCP_SESSIONS: usize = 1024;
-const TCP_DATA_BUF_SIZE: usize = 64 * 1024;
-const TCP_DNS_BUF_SIZE: usize = 8 * 1024;
-const MAX_RX_PACKETS: usize = 512;
-const MAX_TX_PACKETS: usize = 512;
-const MAX_TX_HARD_CAP: usize = MAX_TX_PACKETS + MAX_RX_PACKETS;
-const PKT_POOL_CAP: usize = 256;
-const TCP_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
-const DIRECT_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
-const DNS_IDLE_TIMEOUT: Duration = Duration::from_secs(10);
-const DNS_READ_TIMEOUT: Duration = Duration::from_secs(5);
-const TCP_KEEPALIVE: SmolDuration = SmolDuration::from_secs(28);
-const TCP_TIMEOUT: SmolDuration = SmolDuration::from_secs(75);
 
 enum AcceptTarget {
     Dns,
@@ -48,29 +37,47 @@ enum SynAction {
 }
 
 struct PendingHandshake {
-    tuple: FlowKey,
+    flow: FlowKey,
     target: AcceptTarget,
     created_at: Instant,
 }
 
 /// Shared `smoltcp` socket table mediating between single-threaded `Relay` and `TunStream` tasks.
-struct TcpTable {
+struct SocketTable {
     sockets: SocketSet<'static>,
     closing: Vec<(SocketHandle, FlowKey)>,
-    active_tuples: HashSet<FlowKey>,
+    active_flows: HashSet<FlowKey>,
     waker: Option<Waker>,
     dirty: bool,
+    closed: bool,
 }
 
-impl TcpTable {
+impl SocketTable {
     fn new() -> Self {
         Self {
             sockets: SocketSet::new(Vec::new()),
             closing: Vec::new(),
-            active_tuples: HashSet::new(),
+            active_flows: HashSet::new(),
             waker: None,
             dirty: false,
+            closed: false,
         }
+    }
+
+    fn shutdown(&mut self) {
+        if self.closed {
+            return;
+        }
+        self.closed = true;
+        let handles: Vec<SocketHandle> = self.sockets.iter().map(|(h, _)| h).collect();
+        for handle in handles {
+            self.sockets.get_mut::<smol_tcp::Socket>(handle).abort();
+        }
+        self.sockets = SocketSet::new(Vec::new());
+        self.closing.clear();
+        self.active_flows.clear();
+        self.waker = None;
+        self.dirty = false;
     }
 
     fn register_waker(&mut self, waker: &Waker) {
@@ -94,13 +101,16 @@ impl TcpTable {
         }
     }
 
-    fn can_accept(&mut self, tuple: FlowKey) -> bool {
+    fn can_accept(&mut self, flow: FlowKey) -> bool {
+        if self.closed {
+            return false;
+        }
         self.reap_closed();
-        !self.active_tuples.contains(&tuple) && self.sockets.iter().count() < MAX_TCP_SESSIONS
+        !self.active_flows.contains(&flow) && self.active_flows.len() < consts::TUN_MAX_TCP_SESSIONS
     }
 
-    fn add_socket(&mut self, tuple: FlowKey, sock: smol_tcp::Socket<'static>) -> SocketHandle {
-        self.active_tuples.insert(tuple);
+    fn add_socket(&mut self, flow: FlowKey, sock: smol_tcp::Socket<'static>) -> SocketHandle {
+        self.active_flows.insert(flow);
         self.sockets.add(sock)
     }
 
@@ -108,23 +118,35 @@ impl TcpTable {
         self.sockets.get::<smol_tcp::Socket>(handle).state()
     }
 
-    fn remove_socket(&mut self, handle: SocketHandle, tuple: FlowKey) {
+    fn remove_socket(&mut self, handle: SocketHandle, flow: FlowKey) {
+        if self.closed {
+            return;
+        }
         self.sockets.remove(handle);
-        self.active_tuples.remove(&tuple);
+        self.active_flows.remove(&flow);
     }
 
-    fn abort_socket(&mut self, handle: SocketHandle, tuple: FlowKey) {
+    fn abort_socket(&mut self, handle: SocketHandle, flow: FlowKey) {
+        if self.closed {
+            return;
+        }
         self.sockets.get_mut::<smol_tcp::Socket>(handle).abort();
-        self.closing.push((handle, tuple));
+        self.closing.push((handle, flow));
         self.mark_dirty();
     }
 
     fn close_write(&mut self, handle: SocketHandle) {
+        if self.closed {
+            return;
+        }
         self.sockets.get_mut::<smol_tcp::Socket>(handle).close();
         self.mark_dirty();
     }
 
-    fn release_stream(&mut self, handle: SocketHandle, tuple: FlowKey, write_closed: bool) {
+    fn release_stream(&mut self, handle: SocketHandle, flow: FlowKey, write_closed: bool) {
+        if self.closed {
+            return;
+        }
         let sock = self.sockets.get_mut::<smol_tcp::Socket>(handle);
         if !write_closed {
             sock.close();
@@ -134,19 +156,22 @@ impl TcpTable {
             smol_tcp::State::Closed | smol_tcp::State::TimeWait
         ) {
             self.sockets.remove(handle);
-            self.active_tuples.remove(&tuple);
+            self.active_flows.remove(&flow);
         } else {
-            self.closing.push((handle, tuple));
+            self.closing.push((handle, flow));
             self.mark_dirty();
         }
     }
 
     fn poll_read(
         &mut self,
-        cx: &mut Context<'_>,
+        cx: &mut Context,
         handle: SocketHandle,
         buf: &mut [u8],
     ) -> Poll<io::Result<usize>> {
+        if self.closed {
+            return Poll::Ready(Err(io::Error::from(io::ErrorKind::ConnectionAborted)));
+        }
         let sock = self.sockets.get_mut::<smol_tcp::Socket>(handle);
         if sock.can_recv() {
             let n = sock.recv_slice(buf).unwrap_or(0);
@@ -167,10 +192,13 @@ impl TcpTable {
 
     fn poll_write(
         &mut self,
-        cx: &mut Context<'_>,
+        cx: &mut Context,
         handle: SocketHandle,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
+        if self.closed {
+            return Poll::Ready(Err(io::Error::from(io::ErrorKind::BrokenPipe)));
+        }
         let sock = self.sockets.get_mut::<smol_tcp::Socket>(handle);
         if sock.can_send() {
             let n = sock
@@ -190,17 +218,17 @@ impl TcpTable {
         let Self {
             sockets,
             closing,
-            active_tuples,
+            active_flows,
             ..
         } = self;
-        closing.retain(|&(handle, tuple)| {
+        closing.retain(|&(handle, flow)| {
             let sock = sockets.get::<smol_tcp::Socket>(handle);
             if matches!(
                 sock.state(),
                 smol_tcp::State::Closed | smol_tcp::State::TimeWait
             ) {
                 sockets.remove(handle);
-                active_tuples.remove(&tuple);
+                active_flows.remove(&flow);
                 false
             } else {
                 true
@@ -208,12 +236,50 @@ impl TcpTable {
         });
     }
 
-    fn poll_iface(&mut self, iface: &mut Interface, now: SmolInstant, dev: &mut SmolDevice) {
+    fn drive_iface(&mut self, iface: &mut Interface, now: SmolInstant, dev: &mut SmolDevice) {
         let _ = iface.poll(now, dev, &mut self.sockets);
     }
 
-    fn poll_delay(&self, iface: &mut Interface, now: SmolInstant) -> Option<SmolDuration> {
+    fn next_delay(&self, iface: &mut Interface, now: SmolInstant) -> Option<SmolDuration> {
         iface.poll_delay(now, &self.sockets)
+    }
+
+    fn collect_accepted(
+        &mut self,
+        handshakes: &mut HashMap<SocketHandle, PendingHandshake>,
+    ) -> Vec<(SocketHandle, FlowKey, AcceptTarget)> {
+        if handshakes.is_empty() {
+            return Vec::new();
+        }
+        let ready: Vec<SocketHandle> = handshakes
+            .keys()
+            .copied()
+            .filter(|&h| {
+                matches!(
+                    self.socket_state(h),
+                    smol_tcp::State::Established
+                        | smol_tcp::State::CloseWait
+                        | smol_tcp::State::Closed
+                        | smol_tcp::State::TimeWait
+                )
+            })
+            .collect();
+
+        let mut accepted = Vec::with_capacity(ready.len());
+        for handle in ready {
+            let Some(hs) = handshakes.remove(&handle) else {
+                continue;
+            };
+            if matches!(
+                self.socket_state(handle),
+                smol_tcp::State::Established | smol_tcp::State::CloseWait
+            ) {
+                accepted.push((handle, hs.flow, hs.target));
+            } else {
+                self.remove_socket(handle, hs.flow);
+            }
+        }
+        accepted
     }
 }
 
@@ -243,7 +309,8 @@ impl SmolDevice {
     }
 
     fn can_ingest(&self) -> bool {
-        self.rx_queue.len() < MAX_RX_PACKETS && self.tx_queue.len() < MAX_TX_HARD_CAP
+        self.rx_queue.len() < consts::TUN_MAX_RX_PACKETS
+            && self.tx_queue.len() < consts::TUN_MAX_TX_QUEUE
     }
 
     fn push_rx(&mut self, pkt: &[u8]) {
@@ -260,7 +327,7 @@ impl SmolDevice {
     }
 
     fn has_pending_rx(&self) -> bool {
-        !self.rx_queue.is_empty() && self.tx_queue.len() < MAX_TX_HARD_CAP
+        !self.rx_queue.is_empty() && self.tx_queue.len() < consts::TUN_MAX_TX_QUEUE
     }
 
     fn rx_drained(&self) -> bool {
@@ -268,16 +335,16 @@ impl SmolDevice {
     }
 
     fn can_resume_tx(&self) -> bool {
-        self.tx_stalled && self.tx_queue.len() < MAX_TX_PACKETS
+        self.tx_stalled && self.tx_queue.len() < consts::TUN_MAX_TX_PACKETS
     }
 
     fn clear_stall_if_ready(&mut self) {
-        if self.tx_queue.len() < MAX_TX_PACKETS {
+        if self.tx_queue.len() < consts::TUN_MAX_TX_PACKETS {
             self.tx_stalled = false;
         }
     }
 
-    fn poll_flush_tx(&mut self, cx: &mut Context<'_>, tun: &TunDevice) -> Poll<io::Result<()>> {
+    fn poll_flush_tx(&mut self, cx: &mut Context, tun: &Device) -> Poll<io::Result<()>> {
         while let Some(pkt) = self.tx_queue.front() {
             ready!(tun.poll_send(cx, pkt))?;
             let sent = self.tx_queue.pop_front().unwrap();
@@ -287,7 +354,9 @@ impl SmolDevice {
     }
 
     fn recycle_tx(&mut self, mut buf: Vec<u8>) {
-        if self.tx_pool.len() < PKT_POOL_CAP && buf.capacity() <= self.max_pooled_cap() {
+        if self.tx_pool.len() < consts::TUN_MAX_POOLED_PACKETS
+            && buf.capacity() <= self.max_pooled_cap()
+        {
             buf.clear();
             self.tx_pool.push(buf);
         }
@@ -302,7 +371,7 @@ struct SmolRxToken<'a> {
 
 impl Drop for SmolRxToken<'_> {
     fn drop(&mut self) {
-        if self.pool.len() < PKT_POOL_CAP && self.pkt.capacity() <= self.max_cap {
+        if self.pool.len() < consts::TUN_MAX_POOLED_PACKETS && self.pkt.capacity() <= self.max_cap {
             let mut buf = std::mem::take(&mut self.pkt);
             buf.clear();
             self.pool.push(buf);
@@ -335,12 +404,12 @@ impl TxToken for SmolTxToken<'_> {
     }
 }
 
-impl Device for SmolDevice {
+impl PhyDevice for SmolDevice {
     type RxToken<'a> = SmolRxToken<'a>;
     type TxToken<'a> = SmolTxToken<'a>;
 
     fn receive(&mut self, _: SmolInstant) -> Option<(Self::RxToken<'_>, Self::TxToken<'_>)> {
-        if self.tx_queue.len() >= MAX_TX_HARD_CAP {
+        if self.tx_queue.len() >= consts::TUN_MAX_TX_QUEUE {
             self.tx_stalled = true;
             return None;
         }
@@ -361,7 +430,7 @@ impl Device for SmolDevice {
     }
 
     fn transmit(&mut self, _: SmolInstant) -> Option<Self::TxToken<'_>> {
-        if self.tx_queue.len() >= MAX_TX_PACKETS {
+        if self.tx_queue.len() >= consts::TUN_MAX_TX_PACKETS {
             self.tx_stalled = true;
             return None;
         }
@@ -376,6 +445,10 @@ impl Device for SmolDevice {
         let mut caps = DeviceCapabilities::default();
         caps.medium = Medium::Ip;
         caps.max_transmission_unit = self.mtu;
+        caps.checksum.ipv4 = Checksum::Tx;
+        caps.checksum.tcp = Checksum::Tx;
+        caps.checksum.icmpv4 = Checksum::Tx;
+        caps.checksum.icmpv6 = Checksum::Tx;
         caps
     }
 }
@@ -384,29 +457,29 @@ impl Device for SmolDevice {
 struct TunStream {
     handle: Option<SocketHandle>,
     write_closed: bool,
-    tuple: FlowKey,
-    table: Arc<Mutex<TcpTable>>,
+    flow: FlowKey,
+    table: Arc<Mutex<SocketTable>>,
 }
 
 impl TunStream {
-    fn new(handle: SocketHandle, tuple: FlowKey, table: Arc<Mutex<TcpTable>>) -> Self {
+    fn new(handle: SocketHandle, flow: FlowKey, table: Arc<Mutex<SocketTable>>) -> Self {
         Self {
             handle: Some(handle),
             write_closed: false,
-            tuple,
+            flow,
             table,
         }
     }
 
     fn abort(&mut self) {
         if let Some(handle) = self.handle.take() {
-            self.table.lock().unwrap().abort_socket(handle, self.tuple);
+            self.table.lock().unwrap().abort_socket(handle, self.flow);
         }
     }
 
     fn silent_drop(&mut self) {
         if let Some(handle) = self.handle.take() {
-            self.table.lock().unwrap().remove_socket(handle, self.tuple);
+            self.table.lock().unwrap().remove_socket(handle, self.flow);
         }
     }
 }
@@ -417,7 +490,7 @@ impl Drop for TunStream {
             self.table
                 .lock()
                 .unwrap()
-                .release_stream(handle, self.tuple, self.write_closed);
+                .release_stream(handle, self.flow, self.write_closed);
         }
     }
 }
@@ -425,7 +498,7 @@ impl Drop for TunStream {
 impl AsyncRead for TunStream {
     fn poll_read(
         self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
+        cx: &mut Context,
         buf: &mut [u8],
     ) -> Poll<io::Result<usize>> {
         if buf.is_empty() {
@@ -439,11 +512,7 @@ impl AsyncRead for TunStream {
 }
 
 impl AsyncWrite for TunStream {
-    fn poll_write(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &[u8],
-    ) -> Poll<io::Result<usize>> {
+    fn poll_write(self: Pin<&mut Self>, cx: &mut Context, buf: &[u8]) -> Poll<io::Result<usize>> {
         if buf.is_empty() {
             return Poll::Ready(Ok(0));
         }
@@ -456,11 +525,11 @@ impl AsyncWrite for TunStream {
         self.table.lock().unwrap().poll_write(cx, handle, buf)
     }
 
-    fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+    fn poll_flush(self: Pin<&mut Self>, _: &mut Context) -> Poll<io::Result<()>> {
         Poll::Ready(Ok(()))
     }
 
-    fn poll_close(mut self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+    fn poll_close(mut self: Pin<&mut Self>, _: &mut Context) -> Poll<io::Result<()>> {
         if !self.write_closed {
             self.write_closed = true;
             if let Some(handle) = self.handle {
@@ -474,48 +543,52 @@ impl AsyncWrite for TunStream {
 /// User-space `smoltcp` TCP/ICMP relay terminating L3 streams and forwarding via `Router`.
 pub(super) struct Relay {
     epoch: Instant,
-    tun: Arc<TunDevice>,
+    tun: Arc<Device>,
     router: Arc<Router>,
-    proxy: Option<Dialer>,
+    dialer: Option<Dialer>,
     connector: Connector,
     smol: SmolDevice,
     iface: Interface,
-    table: Arc<Mutex<TcpTable>>,
+    table: Arc<Mutex<SocketTable>>,
     handshakes: HashMap<SocketHandle, PendingHandshake>,
+    tasks: Vec<Task<()>>,
     timer: Option<(SmolInstant, Delay)>,
 }
 
 impl Relay {
     pub(super) fn new(
-        tun: Arc<TunDevice>,
-        tun_v4: Ipv4Addr,
-        tun_v6: Ipv6Cidr,
+        tun: Arc<Device>,
+        tun_ipv4: Ipv4Addr,
+        tun_ipv6: Ipv6Cidr,
         router: Arc<Router>,
-        proxy: Option<Dialer>,
+        dialer: Option<Dialer>,
         connector: Connector,
     ) -> Self {
         let mut smol = SmolDevice::new(usize::from(tun.mtu()));
         let mut cfg = IfaceConfig::new(HardwareAddress::Ip);
         cfg.random_seed = rand::random();
-        let mut iface = Interface::new(cfg, &mut smol, SmolInstant::from_millis(0));
+        let mut iface = Interface::new(cfg, &mut smol, SmolInstant::from_micros(0));
         iface.set_any_ip(true);
         iface.update_ip_addrs(|list| {
-            let _ = list.push(IpCidr::Ipv4(Ipv4Cidr::new(tun_v4, 30)));
-            let _ = list.push(IpCidr::Ipv6(tun_v6));
+            let _ = list.push(IpCidr::Ipv4(Ipv4Cidr::new(tun_ipv4, 30)));
+            let _ = list.push(IpCidr::Ipv6(tun_ipv6));
         });
-        let _ = iface.routes_mut().add_default_ipv4_route(tun_v4);
-        let _ = iface.routes_mut().add_default_ipv6_route(tun_v6.address());
+        let _ = iface.routes_mut().add_default_ipv4_route(tun_ipv4);
+        let _ = iface
+            .routes_mut()
+            .add_default_ipv6_route(tun_ipv6.address());
 
         Self {
             epoch: Instant::now(),
             tun,
             router,
-            proxy,
+            dialer,
             connector,
             smol,
             iface,
-            table: Arc::new(Mutex::new(TcpTable::new())),
+            table: Arc::new(Mutex::new(SocketTable::new())),
             handshakes: HashMap::new(),
+            tasks: Vec::new(),
             timer: None,
         }
     }
@@ -525,17 +598,17 @@ impl Relay {
             return;
         }
 
-        let Some(tuple) = syn else {
+        let Some(flow) = syn else {
             self.smol.push_rx(pkt);
             return;
         };
 
-        if !self.table.lock().unwrap().can_accept(tuple) {
+        if !self.table.lock().unwrap().can_accept(flow) {
             self.smol.push_rx(pkt);
             return;
         }
 
-        let target = match self.classify_syn(tuple) {
+        let target = match self.classify_syn(flow) {
             SynAction::Drop => return,
             SynAction::Reject => {
                 self.smol.push_rx(pkt);
@@ -545,8 +618,8 @@ impl Relay {
         };
 
         let buf_size = match target {
-            AcceptTarget::Dns => TCP_DNS_BUF_SIZE,
-            AcceptTarget::Flow(_) => TCP_DATA_BUF_SIZE,
+            AcceptTarget::Dns => consts::TUN_TCP_DNS_BUF_SIZE,
+            AcceptTarget::Flow(_) => consts::TUN_TCP_BUF_SIZE,
         };
         let mut sock = smol_tcp::Socket::new(
             SocketBuffer::new(vec![0u8; buf_size]),
@@ -554,12 +627,12 @@ impl Relay {
         );
         sock.set_nagle_enabled(false);
         sock.set_ack_delay(None);
-        sock.set_keep_alive(Some(TCP_KEEPALIVE));
-        sock.set_timeout(Some(TCP_TIMEOUT));
+        sock.set_keep_alive(Some(consts::TUN_TCP_KEEPALIVE));
+        sock.set_timeout(Some(consts::TUN_TCP_TIMEOUT));
 
         let listen_ep = IpListenEndpoint {
-            addr: Some(to_smol_ip(tuple.dst.ip())),
-            port: tuple.dst.port(),
+            addr: Some(to_smol_ip(flow.dst.ip())),
+            port: flow.dst.port(),
         };
         if sock.listen(listen_ep).is_err() {
             self.smol.push_rx(pkt);
@@ -567,11 +640,11 @@ impl Relay {
         }
 
         self.smol.push_rx(pkt);
-        let handle = self.table.lock().unwrap().add_socket(tuple, sock);
+        let handle = self.table.lock().unwrap().add_socket(flow, sock);
         self.handshakes.insert(
             handle,
             PendingHandshake {
-                tuple,
+                flow,
                 target,
                 created_at: Instant::now(),
             },
@@ -579,8 +652,11 @@ impl Relay {
         self.drive(Some(handle));
     }
 
-    pub(super) fn poll(&mut self, cx: &mut Context<'_>) -> io::Result<()> {
-        self.table.lock().unwrap().register_waker(cx.waker());
+    pub(super) fn poll_flush_tx(&mut self, cx: &mut Context) -> Poll<io::Result<()>> {
+        self.smol.poll_flush_tx(cx, &self.tun)
+    }
+
+    pub(super) fn step(&mut self, cx: &mut Context) -> io::Result<()> {
         let _ = self.smol.poll_flush_tx(cx, &self.tun)?;
 
         let timer_fired = self
@@ -591,15 +667,32 @@ impl Relay {
             self.timer = None;
         }
 
-        let is_dirty = self.table.lock().unwrap().is_dirty();
-        if self.smol.has_pending_rx() || is_dirty || timer_fired || self.smol.can_resume_tx() {
-            self.drive(None);
-            if let Some((_, delay)) = &mut self.timer
-                && Pin::new(delay).poll(cx).is_ready()
-            {
-                self.timer = None;
-                cx.waker().wake_by_ref();
+        let has_work = self.smol.has_pending_rx() || timer_fired || self.smol.can_resume_tx();
+        let (now, accepted, next_delay) = {
+            let mut table = self.table.lock().unwrap();
+            table.register_waker(cx.waker());
+            if !has_work && !table.is_dirty() {
+                return Ok(());
             }
+            let now = self.smol_now();
+            self.smol.clear_stall_if_ready();
+            let (accepted, next_delay) = Self::drive_locked(
+                &mut table,
+                &mut self.iface,
+                &mut self.smol,
+                &mut self.handshakes,
+                now,
+                None,
+            );
+            (now, accepted, next_delay)
+        };
+        self.finish_drive(now, next_delay, accepted);
+
+        if let Some((_, delay)) = &mut self.timer
+            && Pin::new(delay).poll(cx).is_ready()
+        {
+            self.timer = None;
+            cx.waker().wake_by_ref();
         }
 
         if self.smol.poll_flush_tx(cx, &self.tun)?.is_ready() && self.smol.can_resume_tx() {
@@ -609,13 +702,14 @@ impl Relay {
     }
 
     pub(super) fn sweep(&mut self, now: Instant) {
+        self.tasks.retain(|t| !t.is_finished());
         if self.handshakes.is_empty() {
             return;
         }
         let mut table = self.table.lock().unwrap();
         self.handshakes.retain(|&handle, hs| {
-            if now.saturating_duration_since(hs.created_at) >= TCP_HANDSHAKE_TIMEOUT {
-                table.abort_socket(handle, hs.tuple);
+            if now.saturating_duration_since(hs.created_at) >= consts::TUN_TCP_HANDSHAKE_TIMEOUT {
+                table.abort_socket(handle, hs.flow);
                 false
             } else {
                 true
@@ -623,43 +717,86 @@ impl Relay {
         });
     }
 
-    fn classify_syn(&self, tuple: FlowKey) -> SynAction {
-        if tuple.dst.port() == 53 {
+    pub(super) async fn shutdown(&mut self) {
+        self.handshakes.clear();
+        self.timer = None;
+        self.table.lock().unwrap().shutdown();
+        let tasks = std::mem::take(&mut self.tasks);
+        join_all(tasks.into_iter().map(Task::cancel)).await;
+    }
+
+    fn classify_syn(&self, flow: FlowKey) -> SynAction {
+        if flow.dst.port() == 53 {
             return SynAction::Accept(AcceptTarget::Dns);
         }
-        match self.router.plan_tcp(tuple) {
+        match self.router.plan_tcp(flow) {
             RoutePlan::Ready(Route::Drop) => SynAction::Drop,
             RoutePlan::Ready(Route::Reject) => SynAction::Reject,
             plan => SynAction::Accept(AcceptTarget::Flow(plan)),
         }
     }
 
+    fn smol_now(&self) -> SmolInstant {
+        let micros = self.epoch.elapsed().as_micros().min(i64::MAX as u128) as i64;
+        SmolInstant::from_micros(micros)
+    }
+
     fn drive(&mut self, pending_syn: Option<SocketHandle>) {
-        let now = SmolInstant::from_millis(self.epoch.elapsed().as_millis() as i64);
+        let now = self.smol_now();
         self.smol.clear_stall_if_ready();
 
         let (accepted, next_delay) = {
             let mut table = self.table.lock().unwrap();
-            table.clear_dirty();
-            table.poll_iface(&mut self.iface, now, &mut self.smol);
-
-            if let Some(handle) = pending_syn
-                && self.smol.rx_drained()
-                && table.socket_state(handle) == smol_tcp::State::Listen
-                && let Some(hs) = self.handshakes.remove(&handle)
-            {
-                table.remove_socket(handle, hs.tuple);
-            }
-
-            let accepted = collect_accepted(&mut self.handshakes, &mut table);
-            table.reap_closed();
-            let next_delay = table.poll_delay(&mut self.iface, now);
-            (accepted, next_delay)
+            Self::drive_locked(
+                &mut table,
+                &mut self.iface,
+                &mut self.smol,
+                &mut self.handshakes,
+                now,
+                pending_syn,
+            )
         };
+        self.finish_drive(now, next_delay, accepted);
+    }
+
+    fn drive_locked(
+        table: &mut SocketTable,
+        iface: &mut Interface,
+        smol: &mut SmolDevice,
+        handshakes: &mut HashMap<SocketHandle, PendingHandshake>,
+        now: SmolInstant,
+        pending_syn: Option<SocketHandle>,
+    ) -> (
+        Vec<(SocketHandle, FlowKey, AcceptTarget)>,
+        Option<SmolDuration>,
+    ) {
+        table.clear_dirty();
+        table.drive_iface(iface, now, smol);
+
+        if let Some(handle) = pending_syn
+            && smol.rx_drained()
+            && table.socket_state(handle) == smol_tcp::State::Listen
+            && let Some(hs) = handshakes.remove(&handle)
+        {
+            table.remove_socket(handle, hs.flow);
+        }
+
+        let accepted = table.collect_accepted(handshakes);
+        table.reap_closed();
+        let next_delay = table.next_delay(iface, now);
+        (accepted, next_delay)
+    }
+
+    fn finish_drive(
+        &mut self,
+        now: SmolInstant,
+        next_delay: Option<SmolDuration>,
+        accepted: Vec<(SocketHandle, FlowKey, AcceptTarget)>,
+    ) {
         self.rearm_timer(now, next_delay);
 
-        for (handle, tuple, target) in accepted {
-            let stream = TunStream::new(handle, tuple, Arc::clone(&self.table));
+        for (handle, flow, target) in accepted {
+            let stream = TunStream::new(handle, flow, Arc::clone(&self.table));
             self.spawn_session(stream, target);
         }
     }
@@ -683,68 +820,43 @@ impl Relay {
         }
     }
 
-    fn spawn_session(&self, stream: TunStream, target: AcceptTarget) {
-        let router = Arc::clone(&self.router);
-        match target {
-            AcceptTarget::Dns => {
-                awak::spawn(async move {
-                    if let Err(e) = serve_dns(stream, &router).await {
-                        log::debug!("TUN TCP DNS session ended: {e}");
-                    }
-                })
-                .detach();
-            }
-            AcceptTarget::Flow(plan) => {
-                let proxy = self.proxy.clone();
-                let connector = self.connector.clone();
-                awak::spawn(tunnel_flow(stream, plan, router, proxy, connector)).detach();
-            }
+    fn spawn_session(&mut self, stream: TunStream, target: AcceptTarget) {
+        if self.tasks.len() >= consts::TUN_MAX_TCP_SESSIONS {
+            self.tasks.retain(|t| !t.is_finished());
         }
+        let router = Arc::clone(&self.router);
+        let task = match target {
+            AcceptTarget::Dns => awak::spawn(async move {
+                if let Err(e) = serve_dns(stream, &router).await {
+                    log::debug!("TUN TCP DNS session ended: {e}");
+                }
+            }),
+            AcceptTarget::Flow(plan) => {
+                let dialer = self.dialer.clone();
+                let connector = self.connector.clone();
+                awak::spawn(serve_flow(stream, plan, router, dialer, connector))
+            }
+        };
+        self.tasks.push(task);
     }
 }
 
-fn collect_accepted(
-    handshakes: &mut HashMap<SocketHandle, PendingHandshake>,
-    table: &mut TcpTable,
-) -> Vec<(SocketHandle, FlowKey, AcceptTarget)> {
-    if handshakes.is_empty() {
-        return Vec::new();
+impl Drop for Relay {
+    fn drop(&mut self) {
+        self.tasks.clear();
+        self.table.lock().unwrap().shutdown();
     }
-    let ready: Vec<SocketHandle> = handshakes
-        .keys()
-        .copied()
-        .filter(|&h| {
-            matches!(
-                table.socket_state(h),
-                smol_tcp::State::Established
-                    | smol_tcp::State::CloseWait
-                    | smol_tcp::State::Closed
-                    | smol_tcp::State::TimeWait
-            )
-        })
-        .collect();
-
-    let mut accepted = Vec::with_capacity(ready.len());
-    for handle in ready {
-        let Some(hs) = handshakes.remove(&handle) else {
-            continue;
-        };
-        if matches!(
-            table.socket_state(handle),
-            smol_tcp::State::Established | smol_tcp::State::CloseWait
-        ) {
-            accepted.push((handle, hs.tuple, hs.target));
-        } else {
-            table.remove_socket(handle, hs.tuple);
-        }
-    }
-    accepted
 }
 
 async fn serve_dns(mut stream: TunStream, router: &Router) -> io::Result<()> {
     let mut len_buf = [0u8; 2];
     let mut qbuf = Vec::new();
-    while let Ok(res) = timeout(DNS_IDLE_TIMEOUT, stream.read_exact(&mut len_buf)).await {
+    while let Ok(res) = timeout(
+        consts::TUN_DNS_IDLE_TIMEOUT,
+        stream.read_exact(&mut len_buf),
+    )
+    .await
+    {
         if let Err(e) = res {
             return if e.kind() == io::ErrorKind::UnexpectedEof {
                 Ok(())
@@ -757,7 +869,7 @@ async fn serve_dns(mut stream: TunStream, router: &Router) -> io::Result<()> {
             return Ok(());
         }
         qbuf.resize(qlen, 0);
-        timeout(DNS_READ_TIMEOUT, stream.read_exact(&mut qbuf)).await??;
+        timeout(consts::TUN_DNS_READ_TIMEOUT, stream.read_exact(&mut qbuf)).await??;
         if let Some(resp) = router.exchange_dns(&qbuf).await
             && let Ok(rlen) = u16::try_from(resp.len())
         {
@@ -769,11 +881,11 @@ async fn serve_dns(mut stream: TunStream, router: &Router) -> io::Result<()> {
     Ok(())
 }
 
-async fn tunnel_flow(
+async fn serve_flow(
     mut client: TunStream,
     plan: RoutePlan,
     router: Arc<Router>,
-    proxy: Option<Dialer>,
+    dialer: Option<Dialer>,
     connector: Connector,
 ) {
     let route = router.resolve(plan).await;
@@ -788,17 +900,20 @@ async fn tunnel_flow(
                 return Ok(());
             }
             Route::Proxy(target) => {
-                let Some(dialer) = proxy.as_ref() else {
+                let Some(dialer) = dialer.as_ref() else {
                     return Err(io::Error::from(io::ErrorKind::Unsupported));
                 };
                 let mut upstream = dialer.connect(&target.addr).await?;
                 tcp::tunnel(&mut client, &mut upstream, dialer.max_payload_len()).await?;
             }
             Route::Direct { remote, .. } => {
-                let mut upstream =
-                    timeout(DIRECT_CONNECT_TIMEOUT, connector.connect_tcp(remote)).await??;
+                let mut upstream = timeout(
+                    consts::TUN_DIRECT_CONNECT_TIMEOUT,
+                    connector.connect_tcp(remote),
+                )
+                .await??;
                 let _ = upstream.set_nodelay(true);
-                tcp::tunnel(&mut client, &mut upstream, tcp::COPY_BUFFER_SIZE).await?;
+                tcp::tunnel(&mut client, &mut upstream, consts::COPY_BUF_SIZE).await?;
             }
         }
         Ok(())
@@ -808,8 +923,8 @@ async fn tunnel_flow(
     if let Err(e) = res {
         log::debug!(
             "TUN TCP flow {} -> {} aborted: {e}",
-            client.tuple.src,
-            client.tuple.dst
+            client.flow.src,
+            client.flow.dst
         );
         client.abort();
     }
@@ -890,19 +1005,19 @@ mod tests {
             ));
             let rules = RuleEngine::new(&cfg).unwrap();
             let router = Arc::new(Router::new(Arc::clone(&pool), dns, rules, false, false));
-            let (dev, _peer) = TunDevice::pair(1500).unwrap();
+            let (dev, _peer) = Device::pair(1500).unwrap();
             let mut relay = Relay::new(
                 Arc::new(dev),
-                pool.tun_v4(),
-                pool.tun_v6_cidr(),
+                pool.tun_ipv4_addr(),
+                pool.tun_ipv6_cidr(),
                 router,
                 None,
                 connector,
             );
 
-            // Saturate `tx_queue` one packet shy of `MAX_TX_HARD_CAP` and queue an unaccepted SYN
-            // ahead of the incoming flow so `poll_iface` hits `MAX_TX_HARD_CAP` before consuming it.
-            for _ in 0..(MAX_TX_HARD_CAP - 1) {
+            // Saturate `tx_queue` one packet shy of `TUN_MAX_TX_QUEUE` and queue an unaccepted SYN
+            // ahead of the incoming flow so `drive_iface` hits `TUN_MAX_TX_QUEUE` before consuming it.
+            for _ in 0..(consts::TUN_MAX_TX_QUEUE - 1) {
                 relay.smol.tx_queue.push_back(vec![0u8; 20]);
             }
             let src_ip = Ipv4Addr::new(198, 18, 0, 1);

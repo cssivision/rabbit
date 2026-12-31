@@ -6,9 +6,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use awak::io::Async;
 use awak::net::{TcpListener, TcpStream, UdpSocket};
+use cfg_if::cfg_if;
 use socket2::{Domain, Protocol, Socket, Type};
 
-const SOCKET_BUF_SIZE: usize = 4 * 1024 * 1024;
+use crate::consts;
 
 fn bind_socket(addr: SocketAddr, ty: Type, protocol: Protocol) -> io::Result<Socket> {
     let socket = Socket::new(Domain::for_address(addr), ty, Some(protocol))?;
@@ -28,8 +29,8 @@ pub(crate) fn bind_tcp(addr: SocketAddr) -> io::Result<TcpListener> {
 
 pub(crate) fn bind_udp(addr: SocketAddr) -> io::Result<UdpSocket> {
     let socket = bind_socket(addr, Type::DGRAM, Protocol::UDP)?;
-    let _ = socket.set_recv_buffer_size(SOCKET_BUF_SIZE);
-    let _ = socket.set_send_buffer_size(SOCKET_BUF_SIZE);
+    let _ = socket.set_recv_buffer_size(consts::SOCKET_BUF_SIZE);
+    let _ = socket.set_send_buffer_size(consts::SOCKET_BUF_SIZE);
     UdpSocket::from_std(socket.into())
 }
 
@@ -53,26 +54,25 @@ impl Connector {
         self.snapshot().1
     }
 
-    /// Updates the bound physical interface index and increments `generation` if changed.
-    #[allow(dead_code)] // Driven by `src/tun/route.rs` in Module 5.
-    pub(crate) fn set_interface_index(&self, index: Option<NonZeroU32>) -> bool {
+    /// Applies an `NWPathMonitor` transition, unconditionally bumping `generation` so sockets
+    /// bound to stale local addresses on the same interface (e.g. `en0` Wi-Fi SSID switch or
+    /// `pdp_ip0` cellular IP refresh) are rotated.
+    pub(crate) fn update_network(&self, index: Option<NonZeroU32>) {
         let next_idx = index.map_or(0, NonZeroU32::get);
-        self.0
+        let _ = self
+            .0
             .try_update(Ordering::AcqRel, Ordering::Acquire, |raw| {
-                if raw as u32 == next_idx {
-                    None
-                } else {
-                    let next_gen = ((raw >> 32) as u32).wrapping_add(1);
-                    Some((u64::from(next_gen) << 32) | u64::from(next_idx))
-                }
-            })
-            .is_ok()
+                let next_gen = ((raw >> 32) as u32).wrapping_add(1);
+                Some((u64::from(next_gen) << 32) | u64::from(next_idx))
+            });
     }
 
     pub(crate) async fn connect_tcp(&self, target: SocketAddr) -> io::Result<TcpStream> {
         let target = canonical_addr(target);
-        let (index, _) = self.snapshot();
-        if index.is_none() || target.ip().is_loopback() {
+        let (Some(index), _) = self.snapshot() else {
+            return TcpStream::connect(target).await;
+        };
+        if target.ip().is_loopback() {
             return TcpStream::connect(target).await;
         }
 
@@ -81,7 +81,7 @@ impl Connector {
             Type::STREAM,
             Some(Protocol::TCP),
         )?;
-        apply_device_index(&socket, index, target)?;
+        bind_device(&socket, index, target.is_ipv4())?;
         connect_bound_tcp(socket, target).await
     }
 
@@ -100,29 +100,25 @@ impl Connector {
 
     /// Creates an unconnected outbound UDP socket together with the exact `generation` snapshot
     /// whose interface index was applied to it (used for Full-Cone `DIRECT` NAT sessions).
-    pub(crate) fn bind_udp_tagged(&self, ipv4: bool) -> io::Result<(UdpSocket, u32)> {
-        self.bind_udp_for(ipv4, false)
+    pub(crate) fn bind_udp_tagged(&self, is_ipv4: bool) -> io::Result<(UdpSocket, u32)> {
+        self.bind_udp_for(is_ipv4, false)
     }
 
-    fn bind_udp_for(&self, ipv4: bool, exempt_bind: bool) -> io::Result<(UdpSocket, u32)> {
+    fn bind_udp_for(&self, is_ipv4: bool, exempt_bind: bool) -> io::Result<(UdpSocket, u32)> {
         let (index, generation) = self.snapshot();
-        let local = if ipv4 {
+        let local = if is_ipv4 {
             SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0))
         } else {
             SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0))
         };
         let socket = Socket::new(Domain::for_address(local), Type::DGRAM, Some(Protocol::UDP))?;
         if !exempt_bind && let Some(index) = index {
-            if ipv4 {
-                socket.bind_device_by_index_v4(Some(index))?;
-            } else {
-                socket.bind_device_by_index_v6(Some(index))?;
-            }
+            bind_device(&socket, index, is_ipv4)?;
         }
         socket.set_nonblocking(true)?;
         socket.bind(&local.into())?;
-        let _ = socket.set_recv_buffer_size(SOCKET_BUF_SIZE);
-        let _ = socket.set_send_buffer_size(SOCKET_BUF_SIZE);
+        let _ = socket.set_recv_buffer_size(consts::SOCKET_BUF_SIZE);
+        let _ = socket.set_send_buffer_size(consts::SOCKET_BUF_SIZE);
         let udp = UdpSocket::from_std(socket.into())?;
         Ok((udp, generation))
     }
@@ -138,36 +134,34 @@ impl dns_resolver::Connector for Connector {
     }
 }
 
-fn canonical_addr(addr: SocketAddr) -> SocketAddr {
+pub(crate) fn canonical_addr(addr: SocketAddr) -> SocketAddr {
     SocketAddr::new(addr.ip().to_canonical(), addr.port())
 }
 
-fn apply_device_index(
-    socket: &Socket,
-    index: Option<NonZeroU32>,
-    target: SocketAddr,
-) -> io::Result<()> {
-    let Some(index) = index else {
-        return Ok(());
-    };
-    if target.ip().is_loopback() {
-        return Ok(());
-    }
-    if target.is_ipv4() {
-        socket.bind_device_by_index_v4(Some(index))?;
+fn bind_device(socket: &Socket, index: NonZeroU32, is_ipv4: bool) -> io::Result<()> {
+    if is_ipv4 {
+        socket.bind_device_by_index_v4(Some(index))
     } else {
-        socket.bind_device_by_index_v6(Some(index))?;
+        socket.bind_device_by_index_v6(Some(index))
     }
-    Ok(())
+}
+
+fn is_connect_in_progress(err: &io::Error) -> bool {
+    cfg_if! {
+        if #[cfg(unix)] {
+            err.kind() == io::ErrorKind::WouldBlock
+                || err.raw_os_error() == Some(libc::EINPROGRESS)
+        } else {
+            err.kind() == io::ErrorKind::WouldBlock
+        }
+    }
 }
 
 async fn connect_bound_tcp(socket: Socket, target: SocketAddr) -> io::Result<TcpStream> {
     socket.set_nonblocking(true)?;
     match socket.connect(&target.into()) {
         Ok(()) => {}
-        #[cfg(unix)]
-        Err(err) if err.raw_os_error() == Some(libc::EINPROGRESS) => {}
-        Err(err) if err.kind() == io::ErrorKind::WouldBlock => {}
+        Err(err) if is_connect_in_progress(&err) => {}
         Err(err) => return Err(err),
     }
 
@@ -188,26 +182,24 @@ mod tests {
     use super::*;
 
     #[test]
-    fn generation_bumps_only_when_interface_changes() {
+    fn update_network_rotates_generation_including_same_ifindex() {
         let connector = Connector::direct();
         assert_eq!(connector.snapshot(), (None, 0));
 
-        assert!(!connector.set_interface_index(None));
-        assert_eq!(connector.snapshot(), (None, 0));
-
         let idx2 = NonZeroU32::new(2);
-        assert!(connector.set_interface_index(idx2));
+        connector.update_network(idx2);
         assert_eq!(connector.snapshot(), (idx2, 1));
 
-        assert!(!connector.set_interface_index(idx2));
-        assert_eq!(connector.snapshot(), (idx2, 1));
+        // Same interface index (e.g. `en0` Wi-Fi network change) still rotates generation.
+        connector.update_network(idx2);
+        assert_eq!(connector.snapshot(), (idx2, 2));
 
         let idx5 = NonZeroU32::new(5);
-        assert!(connector.set_interface_index(idx5));
-        assert_eq!(connector.snapshot(), (idx5, 2));
+        connector.update_network(idx5);
+        assert_eq!(connector.snapshot(), (idx5, 3));
 
-        assert!(connector.set_interface_index(None));
-        assert_eq!(connector.snapshot(), (None, 3));
+        connector.update_network(None);
+        assert_eq!(connector.snapshot(), (None, 4));
     }
 
     #[test]
@@ -217,7 +209,7 @@ mod tests {
             let tcp_local = listener.local_addr().unwrap();
 
             let connector = Connector::direct();
-            connector.set_interface_index(NonZeroU32::new(999_999));
+            connector.update_network(NonZeroU32::new(999_999));
 
             // IPv4, IPv6, and IPv4-mapped IPv6 loopback targets bypass device binding.
             let _accepted = awak::spawn(async move { listener.accept().await.unwrap() });
@@ -233,21 +225,22 @@ mod tests {
             assert!(udp_mapped.local_addr().unwrap().is_ipv4());
 
             // Non-loopback targets attempt kernel device binding with bogus index 999_999 and fail.
-            #[cfg(any(target_os = "macos", target_os = "linux"))]
-            {
-                let mapped_pub = IpAddr::V6(Ipv4Addr::new(192, 0, 2, 1).to_ipv6_mapped());
-                assert!(
-                    connector
-                        .connect_udp((Ipv4Addr::new(192, 0, 2, 1), 9000).into())
-                        .is_err()
-                );
-                assert!(connector.connect_udp((mapped_pub, 9000).into()).is_err());
-                assert!(
-                    connector
-                        .connect_tcp((Ipv4Addr::new(192, 0, 2, 1), 443).into())
-                        .await
-                        .is_err()
-                );
+            cfg_if! {
+                if #[cfg(any(target_os = "macos", target_os = "linux"))] {
+                    let mapped_pub = IpAddr::V6(Ipv4Addr::new(192, 0, 2, 1).to_ipv6_mapped());
+                    assert!(
+                        connector
+                            .connect_udp((Ipv4Addr::new(192, 0, 2, 1), 9000).into())
+                            .is_err()
+                    );
+                    assert!(connector.connect_udp((mapped_pub, 9000).into()).is_err());
+                    assert!(
+                        connector
+                            .connect_tcp((Ipv4Addr::new(192, 0, 2, 1), 443).into())
+                            .await
+                            .is_err()
+                    );
+                }
             }
         });
     }

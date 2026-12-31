@@ -2,13 +2,13 @@ use std::io;
 use std::net::IpAddr;
 use std::path::Path;
 
-use maxminddb::{Reader, path};
+use maxminddb::{Mmap, Reader, path};
 
 use super::invalid_input;
 
 pub(super) struct GeoDb {
-    country: Option<Reader<Vec<u8>>>,
-    asn: Option<Reader<Vec<u8>>>,
+    country: Option<Reader<Mmap>>,
+    asn: Option<Reader<Mmap>>,
 }
 
 impl GeoDb {
@@ -20,14 +20,14 @@ impl GeoDb {
     ) -> io::Result<Self> {
         let country = if need_country {
             let p = country_path
-                .ok_or_else(|| invalid_input("GEOIP rule requires `geoip_db` in [client.tun]"))?;
+                .ok_or_else(|| invalid_input("GEOIP rule requires `geoip_db` in [tun]"))?;
             Some(open_mmdb(p, false)?)
         } else {
             None
         };
         let asn = if need_asn {
-            let p = asn_path
-                .ok_or_else(|| invalid_input("IP-ASN rule requires `asn_db` in [client.tun]"))?;
+            let p =
+                asn_path.ok_or_else(|| invalid_input("IP-ASN rule requires `asn_db` in [tun]"))?;
             Some(open_mmdb(p, true)?)
         } else {
             None
@@ -96,9 +96,11 @@ pub(super) fn parse_asn(raw: &str) -> io::Result<u32> {
         .map_err(|_| invalid_input(format!("invalid IP-ASN number {raw:?}")))
 }
 
-fn open_mmdb(path: &Path, expect_asn: bool) -> io::Result<Reader<Vec<u8>>> {
-    let reader = Reader::open_readfile(path)
-        .map_err(|e| invalid_input(format!("failed to open MaxMind DB {path:?}: {e}")))?;
+fn open_mmdb(path: &Path, expect_asn: bool) -> io::Result<Reader<Mmap>> {
+    // SAFETY: MaxMind DB files are read-only assets; callers updating them must write a new
+    // file and atomically `rename` it into place rather than truncating an open file in place.
+    let reader = unsafe { Reader::open_mmap(path) }
+        .map_err(|e| invalid_input(format!("failed to mmap MaxMind DB {path:?}: {e}")))?;
     let db_type = &reader.metadata().database_type;
     let upper = db_type.to_ascii_uppercase();
     let is_asn = upper.contains("ASN") || upper.contains("ISP");
@@ -318,11 +320,32 @@ pub(super) mod tests {
         assert!(GeoDb::open(Some(&asn_path), None, true, false).is_err());
         assert!(GeoDb::open(None, Some(&country_path), false, true).is_err());
 
+        let empty_path = tmp.0.join("empty.mmdb");
+        fs::write(&empty_path, b"").unwrap();
+        assert_eq!(
+            GeoDb::open(Some(&empty_path), None, true, false)
+                .err()
+                .unwrap()
+                .kind(),
+            io::ErrorKind::InvalidInput
+        );
+
         let geo = GeoDb::open(Some(&country_path), Some(&asn_path), true, true).unwrap();
         assert!(geo.matches_country("223.5.5.5".parse().unwrap(), *b"CN"));
         assert!(geo.matches_country("2400:3200::1".parse().unwrap(), *b"CN"));
         assert!(!geo.matches_country("8.8.8.8".parse().unwrap(), *b"CN"));
         assert!(geo.matches_asn("1.1.1.1".parse().unwrap(), 13335));
         assert!(!geo.matches_asn("8.8.8.8".parse().unwrap(), 13335));
+
+        // Atomic `rename` update while `geo` holds an active `Mmap` keeps existing reader valid.
+        let staged = tmp.0.join("Country.mmdb.new");
+        write_country_db(
+            &staged,
+            &[(IpAddr::V4(Ipv4Addr::new(8, 8, 8, 0)), 24, "US")],
+        );
+        fs::rename(&staged, &country_path).unwrap();
+        assert!(geo.matches_country("223.5.5.5".parse().unwrap(), *b"CN"));
+        let geo_reloaded = GeoDb::open(Some(&country_path), None, true, false).unwrap();
+        assert!(geo_reloaded.matches_country("8.8.8.8".parse().unwrap(), *b"US"));
     }
 }

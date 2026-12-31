@@ -102,9 +102,9 @@ checksum = "1505bd5d3d116872e7271a6d4e16d81d0c8570876c8de68093a09ac269d8aac0"
 
 [[package]]
 name = "awak"
-version = "0.2.50"
+version = "0.2.52"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a003ab19487cf025f5761d6fb54307a28749edc408bb4280dc9da195778a0dc5"
+checksum = "ca860173dfc0693d258225b062408f1c6439b0b947aaf83776f97ec82006999e"
 dependencies = [
  "async-task",
  "cfg-if",
@@ -383,6 +383,8 @@ dependencies = [
 [[package]]
 name = "dns-resolver"
 version = "0.3.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e8434883fbcfdaaa8072a53177b6d70592f7671e5d1eab3a86b679a3f939921d"
 dependencies = [
  "awak",
  "bytes",
@@ -828,6 +830,7 @@ checksum = "50e2112ecc37812c977be0f9312bd570335b8b933497d2d6a1f35e51ffd63f0c"
 dependencies = [
  "ipnetwork",
  "memchr",
+ "memmap2",
  "serde",
  "thiserror",
 ]
@@ -843,6 +846,15 @@ name = "memchr"
 version = "2.8.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cf8baf1c55e62ffcace7a9f06f4bd9cd3f0c4beb022d3b367256b91b87513d98"
+
+[[package]]
+name = "memmap2"
+version = "0.9.12"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6b0ca1155a9ecc25aa12e8313a119f32edf0255fea2f44839c4ac0a12b2ac157"
+dependencies = [
+ "libc",
+]
 
 [[package]]
 name = "octseq"
@@ -933,6 +945,7 @@ dependencies = [
  "bytes",
  "camellia",
  "cfb-mode",
+ "cfg-if",
  "chacha20",
  "chacha20poly1305",
  "cipher",

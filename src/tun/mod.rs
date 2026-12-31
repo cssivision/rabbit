@@ -8,97 +8,175 @@ mod udp;
 
 use std::future::Future;
 use std::io;
-use std::net::{Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr};
+use std::num::NonZeroU32;
+use std::os::fd::OwnedFd;
 use std::pin::Pin;
-use std::sync::Arc;
-use std::task::{Context, Poll, ready};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll, Waker, ready};
 use std::time::Instant;
 
 use awak::time::{Interval, interval_at};
-use device::TunDevice;
+use device::Device;
 use dns::{DnsEngine, FakeIpPool};
 use packet::Packet;
 use router::Router;
 use rule::RuleEngine;
 
 use crate::cipher::Key;
-use crate::config::{Mode, TunConfig};
+use crate::config::TunClient;
+use crate::consts;
 use crate::net::Connector;
-use crate::{CHECK_INTERVAL, IDLE_TIMEOUT};
+use crate::raise_nofile_limit;
 
-const RECV_SIZE: usize = 65_536;
-const MAX_BATCH_PACKETS: usize = 64;
-const SNAPSHOT_FLUSH_TICKS: u32 = 20;
+#[derive(Default)]
+struct Shutdown {
+    triggered: AtomicBool,
+    waker: Mutex<Option<Waker>>,
+}
 
-pub(crate) async fn serve(
-    cfg: TunConfig,
-    server_addr: SocketAddr,
-    mode: Mode,
-    key: Key,
+impl Shutdown {
+    fn trigger(&self) {
+        self.triggered.store(true, Ordering::Release);
+        if let Some(waker) = self.waker.lock().unwrap().take() {
+            waker.wake();
+        }
+    }
+
+    fn poll(&self, cx: &mut Context) -> Poll<()> {
+        if self.triggered.load(Ordering::Acquire) {
+            return Poll::Ready(());
+        }
+        *self.waker.lock().unwrap() = Some(cx.waker().clone());
+        if self.triggered.load(Ordering::Acquire) {
+            Poll::Ready(())
+        } else {
+            Poll::Pending
+        }
+    }
+}
+
+/// Thread-safe control handle driving network transitions (`NWPathMonitor`) and graceful shutdown
+/// on an active TUN session.
+#[derive(Clone)]
+pub(crate) struct Handle {
     connector: Connector,
-) -> io::Result<()> {
-    let pool = Arc::new(FakeIpPool::new(
-        cfg.ipv4_cidr,
-        cfg.ipv6_cidr,
-        &[server_addr.ip(), cfg.dns_upstream.ip()],
-        &cfg.fake_ip_snapshot,
-    )?);
-    let rules = RuleEngine::new(&cfg)?;
+    router: Arc<Router>,
+    dns: Arc<DnsEngine>,
+    shutdown: Arc<Shutdown>,
+}
 
-    let (tun_v4, dns_v4, tun_v6) = (pool.tun_v4(), pool.dns_v4(), pool.tun_v6_cidr());
-    let tun = Arc::new(TunDevice::create(tun_v4, dns_v4, tun_v6, cfg.mtu)?);
+impl Handle {
+    pub(crate) fn update_network(
+        &self,
+        ifindex: Option<NonZeroU32>,
+        dns_upstreams: &[IpAddr],
+        ipv6_enabled: bool,
+    ) {
+        self.connector.update_network(ifindex);
+        self.router.set_ipv6_enabled(ipv6_enabled);
+        self.dns.set_upstreams(dns_upstreams, ipv6_enabled);
+    }
+
+    pub(crate) fn shutdown(&self) {
+        self.shutdown.trigger();
+    }
+}
+
+/// Validates config/rules, attaches an externally managed `utun` fd (`NEPacketTunnelProvider`
+/// or `NEPacketTunnelFlow` bridge), and returns `(Handle, runner_future)`.
+pub(crate) fn open(
+    fd: OwnedFd,
+    af_header: bool,
+    cfg: &TunClient,
+) -> io::Result<(
+    Handle,
+    impl Future<Output = io::Result<()>> + Send + 'static,
+)> {
+    let key = Key::new(cfg.method, &cfg.password)?;
+    raise_nofile_limit();
+    let tun_cfg = &cfg.tun;
+    let pool = Arc::new(FakeIpPool::new(
+        tun_cfg.ipv4_cidr,
+        tun_cfg.ipv6_cidr,
+        &[cfg.server_addr.ip(), tun_cfg.dns_upstream.ip()],
+        &tun_cfg.fake_ip_snapshot,
+    )?);
+    let rules = RuleEngine::new(tun_cfg)?;
+    let tun = Device::from_owned_fd(fd, tun_cfg.mtu, af_header)?;
+    let connector = Connector::direct();
+
+    let (tun_ipv4, tun_ipv6) = (pool.tun_ipv4_addr(), pool.tun_ipv6_cidr());
     log::info!(
-        "listening on TUN {} (v4={} -> {}, v6={}, mtu={})",
-        tun.name(),
-        tun_v4,
-        dns_v4,
-        tun_v6,
+        "listening on TUN (v4={}, v6={}, mtu={})",
+        tun_ipv4,
+        tun_ipv6,
         tun.mtu()
     );
 
+    let tun = Arc::new(tun);
     let dns = Arc::new(DnsEngine::new(
         Arc::clone(&pool),
         connector.clone(),
-        cfg.dns_upstream,
+        tun_cfg.dns_upstream,
     ));
-    let tcp_dialer = matches!(mode, Mode::TcpOnly | Mode::TcpAndUdp).then(|| {
-        crate::tcp::client::Dialer::with_connector(server_addr, key.clone(), connector.clone())
+    let tcp_dialer = cfg.mode.has_tcp().then(|| {
+        crate::tcp::client::Dialer::with_connector(cfg.server_addr, key.clone(), connector.clone())
     });
-    let udp_dialer = matches!(mode, Mode::UdpOnly | Mode::TcpAndUdp)
-        .then(|| crate::udp::client::Dialer::with_connector(server_addr, key, connector.clone()));
+    let udp_dialer = cfg.mode.has_udp().then(|| {
+        crate::udp::client::Dialer::with_connector(cfg.server_addr, key, connector.clone())
+    });
     let router = Arc::new(Router::new(
         Arc::clone(&pool),
-        dns,
+        Arc::clone(&dns),
         rules,
         tcp_dialer.is_some(),
         udp_dialer.is_some(),
     ));
     let tcp = tcp::Relay::new(
         Arc::clone(&tun),
-        tun_v4,
-        tun_v6,
+        tun_ipv4,
+        tun_ipv6,
         Arc::clone(&router),
         tcp_dialer,
         connector.clone(),
     );
-    let udp = udp::Relay::new(Arc::clone(&tun), router, udp_dialer, connector);
+    let udp = udp::Relay::new(
+        Arc::clone(&tun),
+        Arc::clone(&router),
+        udp_dialer,
+        connector.clone(),
+    );
 
-    Stack {
+    let shutdown = Arc::new(Shutdown::default());
+    let handle = Handle {
+        connector,
+        router,
+        dns,
+        shutdown: Arc::clone(&shutdown),
+    };
+    let stack = Stack {
         tun,
-        v4_broadcast: pool.v4_cidr().broadcast(),
+        v4_broadcast: pool.ipv4_cidr().broadcast(),
         pool,
         tcp,
         udp,
-        recv_buf: vec![0u8; RECV_SIZE],
-        ticks: interval_at(Instant::now() + CHECK_INTERVAL, CHECK_INTERVAL),
+        recv_buf: vec![0u8; consts::RECV_BUF_SIZE],
+        ticks: interval_at(
+            Instant::now() + consts::CHECK_INTERVAL,
+            consts::CHECK_INTERVAL,
+        ),
         snapshot_ticks: 0,
-    }
-    .await
+        shutdown,
+    };
+
+    Ok((handle, stack.run()))
 }
 
-/// Dual-stack L3 packet scheduler coordinating `TunDevice`, `FakeIpPool`, `tcp::Relay`, and `udp::Relay`.
+/// Dual-stack L3 packet scheduler coordinating `Device`, `FakeIpPool`, `tcp::Relay`, and `udp::Relay`.
 struct Stack {
-    tun: Arc<TunDevice>,
+    tun: Arc<Device>,
     pool: Arc<FakeIpPool>,
     v4_broadcast: Option<Ipv4Addr>,
     tcp: tcp::Relay,
@@ -106,15 +184,22 @@ struct Stack {
     recv_buf: Vec<u8>,
     ticks: Interval,
     snapshot_ticks: u32,
+    shutdown: Arc<Shutdown>,
 }
 
 impl Stack {
-    fn poll_recv(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        for _ in 0..MAX_BATCH_PACKETS {
+    async fn run(mut self) -> io::Result<()> {
+        let res = (&mut self).await;
+        self.tcp.shutdown().await;
+        self.udp.shutdown().await;
+        let _ = self.pool.save_snapshot();
+        res
+    }
+
+    fn poll_recv(&mut self, cx: &mut Context) -> Poll<io::Result<()>> {
+        for _ in 0..consts::MAX_BATCH_PACKETS {
             let n = ready!(self.tun.poll_recv(cx, &mut self.recv_buf))?;
-            if n == 0 {
-                continue;
-            }
+            debug_assert!(n > 0);
 
             match Packet::parse(&self.recv_buf[..n], self.v4_broadcast) {
                 Packet::Drop => {}
@@ -127,9 +212,9 @@ impl Stack {
     }
 
     fn sweep(&mut self, now: Instant) {
-        self.udp.sweep(now, IDLE_TIMEOUT);
+        self.udp.sweep(now, consts::UDP_IDLE_TIMEOUT);
         self.tcp.sweep(now);
-        self.snapshot_ticks = (self.snapshot_ticks + 1) % SNAPSHOT_FLUSH_TICKS;
+        self.snapshot_ticks = (self.snapshot_ticks + 1) % consts::FAKE_IP_FLUSH_TICKS;
         if self.snapshot_ticks == 0
             && let Err(e) = self.pool.save_snapshot()
         {
@@ -147,18 +232,26 @@ impl Drop for Stack {
 impl Future for Stack {
     type Output = io::Result<()>;
 
-    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+    fn poll(self: Pin<&mut Self>, cx: &mut Context) -> Poll<Self::Output> {
         let this = self.get_mut();
 
-        this.tcp.poll(cx)?;
+        if this.shutdown.poll(cx).is_ready() {
+            return Poll::Ready(Ok(()));
+        }
+
+        let _ = this.tcp.poll_flush_tx(cx)?;
         let _ = this.poll_recv(cx)?;
 
         while this.ticks.poll_tick(cx).is_ready() {
             this.sweep(Instant::now());
         }
 
-        this.udp.poll(cx);
-        this.tcp.poll(cx)?;
+        this.udp.step(cx);
+        this.tcp.step(cx)?;
+
+        if this.shutdown.poll(cx).is_ready() {
+            return Poll::Ready(Ok(()));
+        }
 
         Poll::Pending
     }
@@ -166,7 +259,7 @@ impl Future for Stack {
 
 #[cfg(test)]
 mod tests {
-    use std::net::Ipv6Addr;
+    use std::net::{Ipv6Addr, SocketAddr};
     use std::os::fd::{AsRawFd, OwnedFd};
     use std::time::Duration;
 
@@ -186,10 +279,11 @@ mod tests {
     use super::*;
     use crate::addr::Address;
     use crate::cipher::Method;
+    use crate::config::{Mode, TunConfig};
     use crate::net::{bind_tcp, bind_udp};
 
     fn build_test_stack(
-        tun: TunDevice,
+        tun: Device,
         cfg: &TunConfig,
         tcp_dialer: Option<crate::tcp::client::Dialer>,
         udp_dialer: Option<crate::udp::client::Dialer>,
@@ -204,7 +298,7 @@ mod tests {
             )
             .unwrap(),
         );
-        let (tun_v4, tun_v6) = (pool.tun_v4(), pool.tun_v6_cidr());
+        let (tun_ipv4, tun_ipv6) = (pool.tun_ipv4_addr(), pool.tun_ipv6_cidr());
         let tun = Arc::new(tun);
         let dns = Arc::new(DnsEngine::new(
             Arc::clone(&pool),
@@ -221,8 +315,8 @@ mod tests {
         ));
         let tcp = tcp::Relay::new(
             Arc::clone(&tun),
-            tun_v4,
-            tun_v6,
+            tun_ipv4,
+            tun_ipv6,
             Arc::clone(&router),
             tcp_dialer,
             connector.clone(),
@@ -230,13 +324,17 @@ mod tests {
         let udp = udp::Relay::new(Arc::clone(&tun), router, udp_dialer, connector);
         let stack = Stack {
             tun,
-            v4_broadcast: pool.v4_cidr().broadcast(),
+            v4_broadcast: pool.ipv4_cidr().broadcast(),
             pool: Arc::clone(&pool),
             tcp,
             udp,
-            recv_buf: vec![0u8; RECV_SIZE],
-            ticks: interval_at(Instant::now() + CHECK_INTERVAL, CHECK_INTERVAL),
+            recv_buf: vec![0u8; consts::RECV_BUF_SIZE],
+            ticks: interval_at(
+                Instant::now() + consts::CHECK_INTERVAL,
+                consts::CHECK_INTERVAL,
+            ),
             snapshot_ticks: 0,
+            shutdown: Arc::new(Shutdown::default()),
         };
         (stack, pool)
     }
@@ -338,24 +436,25 @@ mod tests {
     }
 
     #[test]
-    fn serve_rejects_bad_rules() {
-        let server_addr: SocketAddr = "127.0.0.1:8388".parse().unwrap();
-        let key = Key::new(Method::Aes128Gcm, "pw").unwrap();
-
+    fn open_rejects_bad_rules() {
+        let (a, _b) = std::os::unix::net::UnixDatagram::pair().unwrap();
         let snap =
             std::env::temp_dir().join(format!("rabbit_tun_init_check_{}.db", std::process::id()));
-        let err = awak::block_on(serve(
-            TunConfig {
+        let cfg = TunClient {
+            server_addr: "127.0.0.1:8388".parse().unwrap(),
+            password: "pw".to_owned(),
+            method: Method::Aes128Gcm,
+            mode: Mode::TcpAndUdp,
+            tun: TunConfig {
                 fake_ip_snapshot: snap.clone(),
                 rules: vec!["UNKNOWN-RULE,foo,PROXY".to_owned()],
                 ..Default::default()
             },
-            server_addr,
-            Mode::TcpAndUdp,
-            key,
-            Connector::direct(),
-        ))
-        .unwrap_err();
+        };
+        let err = match open(a.into(), false, &cfg) {
+            Ok(_) => panic!("expected open to fail on unknown rule"),
+            Err(e) => e,
+        };
         let _ = std::fs::remove_file(&snap);
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
     }
@@ -448,11 +547,11 @@ mod tests {
             drop(ss_probe);
             let ss_tcp_key = ss_key.clone();
             let _ss_tcp = awak::spawn(async move {
-                let _ = crate::tcp::serve(ss_addr, ss_tcp_key).await;
+                let _ = crate::tcp::server::serve(ss_addr, ss_tcp_key).await;
             });
             let ss_udp_key = ss_key.clone();
             let _ss_udp = awak::spawn(async move {
-                let _ = crate::udp::serve(ss_addr, ss_udp_key).await;
+                let _ = crate::udp::server::serve(ss_addr, ss_udp_key).await;
             });
             awak::time::delay_for(Duration::from_millis(20)).await;
 
@@ -473,7 +572,7 @@ mod tests {
                 fake_ip_snapshot: snap.clone(),
                 ..TunConfig::default()
             };
-            let (dev, peer) = TunDevice::pair(1500).unwrap();
+            let (dev, peer) = Device::pair(1500).unwrap();
             let tcp_dialer = crate::tcp::client::Dialer::with_connector(
                 ss_addr,
                 ss_key.clone(),
@@ -709,9 +808,9 @@ mod tests {
                 fake_ip_snapshot: snap.clone(),
                 ..TunConfig::default()
             };
-            // Tiny 4 KiB socket buffer forces `TunDevice::poll_send` into `Poll::Pending`
+            // Tiny 4 KiB socket buffer forces `Device::poll_send` into `Poll::Pending`
             // after just a few 1500B TCP segments.
-            let (dev, peer) = TunDevice::pair_sized(1500, 4096).unwrap();
+            let (dev, peer) = Device::pair_sized(1500, 4096).unwrap();
             let (stack, pool) = build_test_stack(dev, &tun_cfg, None, None);
             let fake_ip = pool.allocate_v4("target.test").unwrap();
             let fake_tcp_dst = SocketAddr::from((fake_ip, tcp_srv_addr.port()));
@@ -841,7 +940,7 @@ mod tests {
                 fake_ip_snapshot: snap.clone(),
                 ..TunConfig::default()
             };
-            let (dev, peer) = TunDevice::pair(1500).unwrap();
+            let (dev, peer) = Device::pair(1500).unwrap();
             let (stack, pool) = build_test_stack(dev, &tun_cfg, None, None);
             let fake_ip = pool.allocate_v4("halfclose.test").unwrap();
             let fake_dst = SocketAddr::from((fake_ip, tcp_srv_addr.port()));
@@ -1039,7 +1138,7 @@ mod tests {
                 fake_ip_snapshot: snap.clone(),
                 ..TunConfig::default()
             };
-            let (dev, peer) = TunDevice::pair(1500).unwrap();
+            let (dev, peer) = Device::pair(1500).unwrap();
             let udp_dialer =
                 crate::udp::client::Dialer::with_connector(ss_addr, ss_key, Connector::direct());
             let (stack, pool) = build_test_stack(dev, &tun_cfg, None, Some(udp_dialer));
@@ -1137,6 +1236,175 @@ mod tests {
             assert_eq!(in_dst, direct_cli);
             assert_eq!(in_payload, b"unsolicited-c");
 
+            let _ = std::fs::remove_file(&snap);
+        });
+    }
+
+    #[test]
+    fn shutdown_cancels_active_tcp_and_dns_immediately_and_same_ifindex_bumps_gen() {
+        awak::block_on(async {
+            // Silent upstream DNS socket that never answers so `spawn_dns` (`time.apple.com` ->
+            // `always-real-ip`) genuinely blocks on the 2s upstream timeout until cancelled.
+            let silent_dns = bind_udp((Ipv4Addr::LOCALHOST, 0).into()).unwrap();
+            let dns_addr = silent_dns.local_addr().unwrap();
+
+            // Local mock proxy server accepting an active TCP session and holding it idle.
+            let proxy_listener = bind_tcp((Ipv4Addr::LOCALHOST, 0).into()).unwrap();
+            let proxy_addr = proxy_listener.local_addr().unwrap();
+
+            let snap =
+                std::env::temp_dir().join(format!("rabbit_weak_tun_{}.db", std::process::id()));
+            let _ = std::fs::remove_file(&snap);
+            let cfg = TunClient {
+                server_addr: proxy_addr,
+                password: "pw".to_owned(),
+                method: Method::Aes128Gcm,
+                mode: Mode::TcpAndUdp,
+                tun: TunConfig {
+                    mtu: 1500,
+                    dns_upstream: dns_addr,
+                    fake_ip_snapshot: snap.clone(),
+                    rules: vec!["FINAL,PROXY".to_owned()],
+                    ..Default::default()
+                },
+            };
+            let (a, peer) = std::os::unix::net::UnixDatagram::pair().unwrap();
+            let peer_async = Async::new(OwnedFd::from(peer)).unwrap();
+
+            let (handle, runner) = open(a.into(), false, &cfg).unwrap();
+            let runner_task = awak::spawn(runner);
+
+            // 1. Establish a real TCP session through TUN so `serve_flow` enters 5-min `IdleTimeout`.
+            let cli_addr = SocketAddr::from((Ipv4Addr::new(198, 18, 0, 1), 41000));
+            let dst_addr = SocketAddr::from((Ipv4Addr::new(203, 0, 113, 5), 443));
+            peer_send(
+                &peer_async,
+                &build_tcp_v4(cli_addr, dst_addr, TcpControl::Syn, 1000, None, &[]),
+            )
+            .await;
+            let mut rx = [0u8; 2048];
+            let n = timeout(Duration::from_secs(2), peer_recv(&peer_async, &mut rx))
+                .await
+                .unwrap();
+            let syn_ack_ip = Ipv4Packet::new_checked(&rx[..n]).unwrap();
+            let syn_ack = TcpPacket::new_checked(syn_ack_ip.payload()).unwrap();
+            assert!(syn_ack.syn() && syn_ack.ack());
+            peer_send(
+                &peer_async,
+                &build_tcp_v4(
+                    cli_addr,
+                    dst_addr,
+                    TcpControl::None,
+                    1001,
+                    Some(syn_ack.seq_number().0 + 1),
+                    b"hello",
+                ),
+            )
+            .await;
+
+            let (mut accepted_proxy, _) = timeout(Duration::from_secs(2), proxy_listener.accept())
+                .await
+                .unwrap()
+                .unwrap();
+            let mut hdr_buf = [0u8; 64];
+            let read_n = timeout(Duration::from_secs(2), accepted_proxy.read(&mut hdr_buf))
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(read_n > 0);
+
+            // 2. Inject an `always-real-ip` DNS query so `spawn_dns` blocks on `silent_dns`.
+            let mut q = MessageBuilder::new_vec().question();
+            q.push(("time.apple.com".parse::<Name<Vec<u8>>>().unwrap(), Rtype::A))
+                .unwrap();
+            let mut pkt = Vec::new();
+            Datagram::encode(
+                SocketAddr::from((Ipv4Addr::new(198, 18, 0, 1), 50000)),
+                SocketAddr::from((Ipv4Addr::new(198, 18, 0, 2), 53)),
+                &q.finish(),
+                &mut pkt,
+            )
+            .unwrap();
+            peer_send(&peer_async, &pkt).await;
+            awak::time::delay_for(Duration::from_millis(20)).await;
+
+            // 3. `update_network` must bump `Connector` generation even when `ifindex` stays `7`
+            // (e.g. `en0` Wi-Fi SSID switch or `pdp_ip0` cellular IP refresh).
+            assert_eq!(handle.connector.generation(), 0);
+            handle.update_network(
+                NonZeroU32::new(7),
+                &[
+                    "1.1.1.1".parse().unwrap(),
+                    "2606:4700:4700::1111".parse().unwrap(),
+                ],
+                false,
+            );
+            assert_eq!(handle.connector.generation(), 1);
+            handle.update_network(NonZeroU32::new(7), &["1.1.1.1".parse().unwrap()], true);
+            assert_eq!(handle.connector.generation(), 2);
+
+            // 4. Shutdown must cancel both `serve_flow` (closing `accepted_proxy` immediately,
+            // NOT after 5-min `TCP_IDLE_TIMEOUT`) and `spawn_dns` (well before 2s DNS timeout).
+            handle.shutdown();
+            timeout(Duration::from_millis(400), runner_task)
+                .await
+                .unwrap()
+                .unwrap();
+
+            // Upstream proxy socket must see immediate EOF/reset because `serve_flow` was cancelled.
+            let mut rest = Vec::new();
+            let eof_res = timeout(
+                Duration::from_millis(300),
+                accepted_proxy.read_to_end(&mut rest),
+            )
+            .await
+            .unwrap();
+            assert!(matches!(eof_res, Ok(_) | Err(_)));
+
+            let peer_std = std::os::unix::net::UnixDatagram::from(peer_async.into_inner().unwrap());
+            peer_std.set_nonblocking(true).unwrap();
+            let send_err = peer_std.send(b"after-stop").unwrap_err();
+            assert!(
+                matches!(
+                    send_err.kind(),
+                    io::ErrorKind::ConnectionRefused | io::ErrorKind::NotConnected
+                ),
+                "expected peer socket to see closed fd immediately, got {send_err:?}"
+            );
+
+            // 5. Non-datagram fds are rejected upfront (closing the owned fd), and 0-byte
+            //    datagrams on a valid SOCK_DGRAM fd are discarded without terminating `runner`.
+            let (s1, mut s2) = std::os::unix::net::UnixStream::pair().unwrap();
+            let sub_cfg = TunClient {
+                mode: Mode::TcpOnly,
+                ..cfg
+            };
+            let err = match open(s1.into(), false, &sub_cfg) {
+                Ok(_) => panic!("expected SOCK_STREAM fd to be rejected"),
+                Err(e) => e,
+            };
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+            s2.set_nonblocking(true).unwrap();
+            let mut probe = [0u8; 1];
+            assert_eq!(io::Read::read(&mut s2, &mut probe).unwrap(), 0);
+
+            let (d1, d2) = std::os::unix::net::UnixDatagram::pair().unwrap();
+            let (dgram_handle, dgram_runner) = open(d1.into(), false, &sub_cfg).unwrap();
+            let mut dgram_runner = std::pin::pin!(dgram_runner);
+            d2.send(&[]).unwrap();
+            assert!(
+                timeout(Duration::from_millis(30), &mut dgram_runner)
+                    .await
+                    .is_err(),
+                "0-byte datagram must not terminate TUN runner"
+            );
+            dgram_handle.shutdown();
+            timeout(Duration::from_millis(300), dgram_runner)
+                .await
+                .unwrap()
+                .unwrap();
+
+            drop(silent_dns);
             let _ = std::fs::remove_file(&snap);
         });
     }

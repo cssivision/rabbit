@@ -12,12 +12,14 @@ use std::str::FromStr;
 use smoltcp::wire::IpCidr;
 
 use domain::DomainSet;
+pub(super) use domain::has_domain_suffix;
 use geo::GeoDb;
 use parse::Stmt;
 
 use super::dns::DnsEngine;
 use crate::addr::Address;
 use crate::config::TunConfig;
+use crate::net::canonical_addr;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Proto {
@@ -156,13 +158,21 @@ impl RuleEngine {
         proto: Proto,
         target: &Address,
         prefer_v4: bool,
+        ipv6_enabled: bool,
         dns: &DnsEngine,
     ) -> Option<(Action, Option<IpAddr>)> {
         let (Some(host), None) = parse_target(target)? else {
             return None;
         };
         let res = dns.resolve_real(&host).await;
-        self.finish_with_resolved(proto, &host, target.port(), prefer_v4, res.as_deref())
+        self.finish_with_resolved(
+            proto,
+            &host,
+            target.port(),
+            prefer_v4,
+            ipv6_enabled,
+            res.as_deref(),
+        )
     }
 
     fn finish_with_resolved<E: fmt::Display>(
@@ -171,10 +181,11 @@ impl RuleEngine {
         norm_host: &str,
         port: u16,
         prefer_v4: bool,
+        ipv6_enabled: bool,
         res: Result<&[IpAddr], E>,
     ) -> Option<(Action, Option<IpAddr>)> {
         let resolved = match res {
-            Ok(ips) => match ResolvedIps::from_slice(ips, prefer_v4) {
+            Ok(ips) => match ResolvedIps::from_slice(ips, prefer_v4 || !ipv6_enabled) {
                 Some(r) => r,
                 None => {
                     return self
@@ -199,7 +210,10 @@ impl RuleEngine {
         };
         for (matcher, action) in &self.rules {
             if let Verdict::Match(rule_ip) = matcher.eval(&self.geo, &ctx) {
-                return Some((*action, Some(rule_ip.unwrap_or(resolved.primary))));
+                let chosen = rule_ip
+                    .filter(|ip| ipv6_enabled || ip.is_ipv4())
+                    .unwrap_or(resolved.primary);
+                return Some((*action, Some(chosen)));
             }
         }
         Some((self.final_action, Some(resolved.primary)))
@@ -211,15 +225,27 @@ pub(super) async fn resolve_direct(
     target: &Address,
     chosen_ip: Option<IpAddr>,
     prefer_v4: bool,
+    ipv6_enabled: bool,
 ) -> io::Result<SocketAddr> {
+    let check_v6 = |sa: SocketAddr| -> io::Result<SocketAddr> {
+        let sa = canonical_addr(sa);
+        if !ipv6_enabled && sa.is_ipv6() && !sa.ip().is_loopback() {
+            return Err(io::Error::new(
+                io::ErrorKind::NetworkUnreachable,
+                "IPv6 outbound is disabled on current physical network",
+            ));
+        }
+        Ok(sa)
+    };
+
     match (target, chosen_ip) {
-        (Address::Socket(sa), _) => Ok(*sa),
-        (Address::Domain(_, port), Some(ip)) => Ok(SocketAddr::new(ip, *port)),
+        (Address::Socket(sa), _) => check_v6(*sa),
+        (Address::Domain(_, port), Some(ip)) => check_v6(SocketAddr::new(ip, *port)),
         (Address::Domain(host, port), None) => {
             let ips = dns.resolve_real(host).await?;
-            let resolved = ResolvedIps::from_slice(&ips, prefer_v4)
+            let resolved = ResolvedIps::from_slice(&ips, prefer_v4 || !ipv6_enabled)
                 .ok_or_else(|| io::Error::new(io::ErrorKind::AddrNotAvailable, "empty DNS"))?;
-            Ok(SocketAddr::new(resolved.primary, *port))
+            check_v6(SocketAddr::new(resolved.primary, *port))
         }
     }
 }
@@ -269,7 +295,7 @@ impl Matcher {
         match self {
             Self::DomainExact(d) => Verdict::from_bool(ctx.host == Some(d.as_str())),
             Self::DomainSuffix(s) => {
-                Verdict::from_bool(ctx.host.is_some_and(|h| domain::has_suffix(h, s)))
+                Verdict::from_bool(ctx.host.is_some_and(|h| domain::has_domain_suffix(h, s)))
             }
             Self::DomainKeyword(k) => {
                 Verdict::from_bool(ctx.host.is_some_and(|h| h.contains(k.as_str())))
@@ -281,8 +307,7 @@ impl Matcher {
             Self::DomainSet(set) => Verdict::from_bool(ctx.host.is_some_and(|h| set.matches(h))),
             Self::DstPort(range) => Verdict::from_bool(range.contains(&ctx.port)),
             Self::Protocol(expected) => Verdict::from_bool(ctx.proto == *expected),
-            Self::IpCidr { cidr, no_resolve } => eval_ip(
-                ctx,
+            Self::IpCidr { cidr, no_resolve } => ctx.eval_ip(
                 *no_resolve,
                 |ip| cidr_contains(*cidr, ip),
                 |res| match *cidr {
@@ -293,8 +318,7 @@ impl Matcher {
             Self::GeoIp {
                 country,
                 no_resolve,
-            } => eval_ip(
-                ctx,
+            } => ctx.eval_ip(
                 *no_resolve,
                 |ip| geo.matches_country(ip, *country),
                 |res| {
@@ -302,8 +326,7 @@ impl Matcher {
                         .then_some(res.primary)
                 },
             ),
-            Self::IpAsn { asn, no_resolve } => eval_ip(
-                ctx,
+            Self::IpAsn { asn, no_resolve } => ctx.eval_ip(
                 *no_resolve,
                 |ip| geo.matches_asn(ip, *asn),
                 |res| geo.matches_asn(res.primary, *asn).then_some(res.primary),
@@ -350,6 +373,26 @@ struct MatchCtx<'a> {
     resolved: Option<ResolvedIps>,
 }
 
+impl MatchCtx<'_> {
+    fn eval_ip(
+        &self,
+        no_resolve: bool,
+        check_literal: impl FnOnce(IpAddr) -> bool,
+        check_resolved: impl FnOnce(ResolvedIps) -> Option<IpAddr>,
+    ) -> Verdict {
+        if let Some(ip) = self.ip {
+            return Verdict::from_bool(check_literal(ip));
+        }
+        if no_resolve {
+            return Verdict::Miss;
+        }
+        match self.resolved {
+            None => Verdict::NeedDns,
+            Some(res) => check_resolved(res).map_or(Verdict::Miss, |ip| Verdict::Match(Some(ip))),
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 struct ResolvedIps {
     v4: Option<Ipv4Addr>,
@@ -377,24 +420,6 @@ impl ResolvedIps {
             (_, None, None) => return None,
         };
         Some(Self { v4, v6, primary })
-    }
-}
-
-fn eval_ip(
-    ctx: &MatchCtx<'_>,
-    no_resolve: bool,
-    check_literal: impl FnOnce(IpAddr) -> bool,
-    check_resolved: impl FnOnce(ResolvedIps) -> Option<IpAddr>,
-) -> Verdict {
-    if let Some(ip) = ctx.ip {
-        return Verdict::from_bool(check_literal(ip));
-    }
-    if no_resolve {
-        return Verdict::Miss;
-    }
-    match ctx.resolved {
-        None => Verdict::NeedDns,
-        Some(res) => check_resolved(res).map_or(Verdict::Miss, |ip| Verdict::Match(Some(ip))),
     }
 }
 
@@ -494,6 +519,17 @@ mod tests {
         prefer_v4: bool,
         resolve: impl FnOnce(&str) -> io::Result<Vec<IpAddr>>,
     ) -> Option<(Action, Option<IpAddr>)> {
+        eval_with_v6(engine, target, proto, prefer_v4, true, resolve)
+    }
+
+    fn eval_with_v6(
+        engine: &RuleEngine,
+        target: Address,
+        proto: Proto,
+        prefer_v4: bool,
+        ipv6_enabled: bool,
+        resolve: impl FnOnce(&str) -> io::Result<Vec<IpAddr>>,
+    ) -> Option<(Action, Option<IpAddr>)> {
         if let Some(act) = engine.match_sync(proto, &target) {
             return Some((act, None));
         }
@@ -501,7 +537,14 @@ mod tests {
             return None;
         };
         let res = resolve(&host);
-        engine.finish_with_resolved(proto, &host, target.port(), prefer_v4, res.as_deref())
+        engine.finish_with_resolved(
+            proto,
+            &host,
+            target.port(),
+            prefer_v4,
+            ipv6_enabled,
+            res.as_deref(),
+        )
     }
 
     #[test]
@@ -662,6 +705,16 @@ mod tests {
                 "2400:3200::1".parse().unwrap(),
             ])),
             Some((Action::Direct, Some("2400:3200::1".parse().unwrap())))
+        );
+        // Without IPv6 outbound, even `prefer_v4 == false` falls back to IPv4 for `DIRECT`.
+        assert_eq!(
+            eval_with_v6(&engine, dom("cn.example"), Proto::Tcp, false, false, |_| {
+                Ok(vec![
+                    "223.5.5.5".parse().unwrap(),
+                    "2400:3200::1".parse().unwrap(),
+                ])
+            }),
+            Some((Action::Direct, Some("223.5.5.5".parse().unwrap())))
         );
         assert_eq!(
             eval(&engine, dom("cf.example"), Proto::Tcp, true, |_| Ok(vec![

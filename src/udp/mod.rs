@@ -1,21 +1,35 @@
 pub(crate) mod client;
 mod legacy;
-mod server;
+pub(crate) mod server;
 mod sip022;
 
+use std::cell::RefCell;
 use std::io;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 
-pub(crate) use server::serve;
-
 use crate::addr::Address;
 use crate::cipher::Key;
+use crate::consts;
 
-const MAX_PAYLOAD: usize = 65_507;
-const RECV_SIZE: usize = 65_536;
-const MAX_PENDING_PACKETS: usize = 64;
+pub(crate) fn is_transient_recv_error(err: &io::Error) -> bool {
+    matches!(
+        err.kind(),
+        io::ErrorKind::ConnectionRefused | io::ErrorKind::Interrupted
+    )
+}
+
+/// Borrows the current worker thread's `(recv, send)` buffers for a synchronous poll step.
+pub(crate) fn with_bufs<R>(f: impl FnOnce(&mut [u8], &mut Vec<u8>) -> R) -> R {
+    thread_local! {
+        static BUFS: RefCell<(Box<[u8]>, Vec<u8>)> = RefCell::new((
+            vec![0u8; consts::RECV_BUF_SIZE].into_boxed_slice(),
+            Vec::with_capacity(2048),
+        ));
+    }
+    BUFS.with_borrow_mut(|(recv, send)| f(recv, send))
+}
 
 static EPOCH: LazyLock<Instant> = LazyLock::new(Instant::now);
 
@@ -73,7 +87,7 @@ impl Opener {
     }
 }
 
-fn client_session(key: &Key) -> io::Result<(Sealer, Opener)> {
+fn client_pair(key: &Key) -> io::Result<(Sealer, Opener)> {
     if key.method().is_aead2022() {
         let (sealer, opener) = sip022::client_pair(key)?;
         Ok((Sealer::Sip022(Arc::new(sealer)), Opener::Sip022(opener)))
@@ -118,9 +132,9 @@ impl Codec {
         }
     }
 
-    fn sweep_idle(&mut self, now: Instant, idle: Duration) {
+    fn sweep(&mut self, now: Instant, idle: Duration) {
         if let Self::Sip022(server) = self {
-            server.sweep_idle(now, idle);
+            server.sweep(now, idle);
         }
     }
 }
@@ -201,5 +215,24 @@ mod socks5 {
             buf[2] = 1;
             assert_eq!(decode(&buf).unwrap_err().kind(), io::ErrorKind::Unsupported);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn with_bufs_reuses_thread_local_buffers() {
+        let (recv_ptr, send_ptr) = with_bufs(|recv, send| {
+            assert_eq!(recv.len(), consts::RECV_BUF_SIZE);
+            send.extend_from_slice(b"frame");
+            (recv.as_ptr(), send.as_ptr())
+        });
+
+        with_bufs(|recv, send| {
+            assert_eq!(recv.as_ptr(), recv_ptr);
+            assert_eq!(send.as_ptr(), send_ptr);
+        });
     }
 }

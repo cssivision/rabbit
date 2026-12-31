@@ -2,13 +2,12 @@ use std::io;
 use std::net::IpAddr;
 use std::str::FromStr;
 use std::sync::OnceLock;
-use std::time::Duration;
 
 use awak::time::timeout;
 use dns_resolver::{IpStrategy, ResolvConf, Resolver};
 use rand::{RngExt, rng};
 
-const RESOLVE_TIMEOUT: Duration = Duration::from_secs(1);
+use crate::consts;
 
 static GLOBAL_RESOLVER: OnceLock<Resolver> = OnceLock::new();
 
@@ -23,7 +22,7 @@ pub async fn resolve(host: &str) -> io::Result<IpAddr> {
         return Ok(addr);
     }
     let resolver = GLOBAL_RESOLVER.get_or_init(new_resolver);
-    let results = timeout(RESOLVE_TIMEOUT, resolver.lookup_host(host))
+    let results = timeout(consts::RESOLVE_TIMEOUT, resolver.lookup_host(host))
         .await
         .map_err(|_| {
             io::Error::new(io::ErrorKind::TimedOut, format!("resolve {host} timeout"))

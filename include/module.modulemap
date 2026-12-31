@@ -1,0 +1,4 @@
+module RabbitCore {
+    header "rabbit.h"
+    export *
+}

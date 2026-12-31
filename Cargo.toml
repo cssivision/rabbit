@@ -8,7 +8,11 @@ description = "personal VPN in rust."
 readme = "README.md"
 edition = "2024"
 
+[lib]
+crate-type = ["lib", "staticlib"]
+
 [dependencies]
+cfg-if = "1.0"
 serde = { version = "1.0", features = ["derive"] }
 toml = "1.0"
 log = "0.4"
@@ -16,11 +20,11 @@ env_logger = "0.11"
 getopts = "0.2"
 rand = "0.10"
 md5 = "0.8"
-awak = "0.2.50"
+awak = "0.2.52"
 hyper = { version = "1", features = ["client", "server", "http1"] }
 http-body-util = "0.1"
 hyper-rt = "0.1"
-dns-resolver = { version = "0.3.2", path = "../dns-resolver" }
+dns-resolver = "0.3.2"
 domain = { version = "0.13", features = ["bytes"] }
 smoltcp = { version = "0.14", default-features = false, features = [
     "std",
@@ -32,12 +36,12 @@ smoltcp = { version = "0.14", default-features = false, features = [
     "socket-tcp",
     "auto-icmp-echo-reply",
 ] }
-maxminddb = "0.34"
+maxminddb = { version = "0.34", features = ["mmap"] }
 aes = "0.9"
 camellia = "0.2"
 socket2 = { version = "0.6", features = ["all"] }
 cfb-mode = "0.9"
-chacha20 = { version = "0.10", features = ["legacy"] }
+chacha20 = { version = "0.10", features = ["legacy", "xchacha"] }
 salsa20 = "0.11"
 blake3 = "1.8"
 ctr = "0.10"
@@ -68,3 +72,9 @@ harness = false
 name = "udp"
 path = "tests/udp/bench.rs"
 harness = false
+
+[[bench]]
+name = "tun"
+path = "tests/tun/bench.rs"
+harness = false
+

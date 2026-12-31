@@ -1,18 +1,24 @@
 #![allow(dead_code)]
 
+pub mod bench;
+pub mod rabbit;
+
+use std::fs::DirBuilder;
 use std::io;
 use std::net::{
     Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, TcpListener as StdTcpListener,
     UdpSocket as StdUdpSocket,
 };
+use std::os::unix::fs::DirBuilderExt;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 
+use ::rabbit::addr::Address;
+use ::rabbit::cipher::Method;
 use awak::net::{TcpListener, TcpStream};
 use futures_util::io::BufReader;
 use futures_util::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use rabbit::addr::Address;
-use rabbit::cipher::Method;
 use socket2::{Domain, Protocol, SockRef, Socket, Type};
 
 pub const LOOPBACK: (Ipv4Addr, u16) = (Ipv4Addr::LOCALHOST, 0);
@@ -393,4 +399,17 @@ pub async fn send_http_request(
     check_payload(&mut reader, download).await?;
     assert_eq!(reader.read(&mut [0]).await?, 0, "unexpected response data");
     Ok(())
+}
+
+pub fn temp_dir(label: &str) -> io::Result<PathBuf> {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    loop {
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!("rabbit-{label}-{}-{id}", std::process::id()));
+        match DirBuilder::new().mode(0o700).create(&path) {
+            Ok(()) => return Ok(path),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
 }

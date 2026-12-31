@@ -1,21 +1,19 @@
 #![allow(dead_code)]
 
-use std::fs::{self, DirBuilder, File};
+use std::fs::{self, File};
 use std::io;
 use std::net::{SocketAddr, TcpStream, UdpSocket};
-use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use rabbit::addr::Address;
-use rabbit::cipher::Method;
+use ::rabbit::addr::Address;
+use ::rabbit::cipher::Method;
 
-use crate::support::{
+use super::{
     LOOPBACK, method_name, password_for, reserve_both, reserve_tcp, reserve_udp, socks5_udp_pack,
-    socks5_udp_unpack,
+    socks5_udp_unpack, temp_dir,
 };
 
 /// Spawned `rabbit` child process running both `[[server]]` and `[[client]]` in an isolated config dir.
@@ -196,17 +194,4 @@ fn render_config(
          method = \"{method_str}\"\n\
          mode = \"{mode}\"\n"
     )
-}
-
-fn temp_dir(label: &str) -> io::Result<PathBuf> {
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-    loop {
-        let id = NEXT.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!("rabbit-{label}-{}-{id}", std::process::id()));
-        match DirBuilder::new().mode(0o700).create(&path) {
-            Ok(()) => return Ok(path),
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
-            Err(e) => return Err(e),
-        }
-    }
 }

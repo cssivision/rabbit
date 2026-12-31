@@ -89,7 +89,7 @@ fn validate_domain(s: &str, raw: &str) -> io::Result<String> {
     Ok(s.to_ascii_lowercase())
 }
 
-pub(super) fn has_suffix(host: &str, suffix: &str) -> bool {
+pub(in crate::tun) fn has_domain_suffix(host: &str, suffix: &str) -> bool {
     host == suffix
         || host
             .strip_suffix(suffix)

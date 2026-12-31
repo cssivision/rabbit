@@ -3,20 +3,17 @@ use std::io;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, ready};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::Instant;
 
 use bytes::{BufMut, BytesMut};
 use futures_util::{AsyncRead, AsyncWrite};
 
-use crate::cipher::{Decryptor, Encryptor, Key};
-
-const MAX_MESSAGE_AGE_SECS: u64 = 30;
-const SALT_ROTATE_INTERVAL: Duration = Duration::from_secs(2 * MAX_MESSAGE_AGE_SECS);
-const INITIAL_BUF_CAP: usize = 4096;
+use crate::cipher::{Decryptor, Encryptor, Key, unix_secs};
+use crate::consts;
 
 /// Rotating two-bucket salt replay filter covering the full `±30s` AEAD-2022 timestamp window.
 ///
-/// Each bucket spans 60s (`2 * MAX_MESSAGE_AGE_SECS`), ensuring every authenticated request
+/// Each bucket spans 60s (`2 * AEAD2022_MAX_TIME_DIFF_SECS`), ensuring every authenticated request
 /// salt remains recorded for `[60s, 120s)` — strictly outliving its timestamp validity.
 pub(super) struct SaltFilter {
     inner: Mutex<SaltBuckets>,
@@ -47,14 +44,14 @@ impl SaltFilter {
         let mut guard = self.inner.lock().unwrap();
         let buckets = &mut *guard;
         let elapsed = now.saturating_duration_since(buckets.last_rotate);
-        if elapsed >= SALT_ROTATE_INTERVAL * 2 {
+        if elapsed >= consts::AEAD2022_SALT_ROTATE_INTERVAL * 2 {
             buckets.current.clear();
             buckets.previous.clear();
             buckets.last_rotate = now;
-        } else if elapsed >= SALT_ROTATE_INTERVAL {
+        } else if elapsed >= consts::AEAD2022_SALT_ROTATE_INTERVAL {
             buckets.previous.clear();
             std::mem::swap(&mut buckets.current, &mut buckets.previous);
-            buckets.last_rotate += SALT_ROTATE_INTERVAL;
+            buckets.last_rotate += consts::AEAD2022_SALT_ROTATE_INTERVAL;
         }
 
         if buckets.current.contains(&key) || buckets.previous.contains(&key) {
@@ -100,7 +97,7 @@ impl StreamType {
         };
 
         out.put_u8(self as u8);
-        out.put_u64(unix_timestamp());
+        out.put_u64(unix_secs());
         if let Some(seed) = response_seed {
             out.put_slice(seed);
         }
@@ -130,7 +127,7 @@ impl StreamType {
         }
 
         let timestamp = u64::from_be_bytes(ts);
-        if timestamp.abs_diff(unix_timestamp()) > MAX_MESSAGE_AGE_SECS {
+        if timestamp.abs_diff(unix_secs()) > consts::AEAD2022_MAX_TIME_DIFF_SECS {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "AEAD-2022 header timestamp skew exceeds 30s",
@@ -185,11 +182,7 @@ impl<S> CryptoStream<S> {
         Self::new(key, stream, StreamType::Response, StreamType::Request, None)
     }
 
-    pub(super) fn server_with_filter(
-        key: Key,
-        stream: S,
-        salt_filter: Option<Arc<SaltFilter>>,
-    ) -> Self {
+    pub(super) fn server(key: Key, stream: S, salt_filter: Option<Arc<SaltFilter>>) -> Self {
         Self::new(
             key,
             stream,
@@ -226,7 +219,7 @@ where
 {
     fn poll_read(
         mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
+        cx: &mut Context,
         buf: &mut [u8],
     ) -> Poll<io::Result<usize>> {
         let Self {
@@ -244,7 +237,7 @@ where
 {
     fn poll_write(
         mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
+        cx: &mut Context,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
         let Self {
@@ -255,12 +248,12 @@ where
         writer.poll_write(cx, stream, buf, reader.peer_seed())
     }
 
-    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context) -> Poll<io::Result<()>> {
         let Self { stream, writer, .. } = &mut *self;
         writer.poll_flush(cx, stream)
     }
 
-    fn poll_close(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+    fn poll_close(mut self: Pin<&mut Self>, cx: &mut Context) -> Poll<io::Result<()>> {
         let Self { stream, writer, .. } = &mut *self;
         ready!(writer.poll_flush(cx, stream))?;
         Pin::new(stream).poll_close(cx)
@@ -318,7 +311,7 @@ impl Reader {
     }
 
     fn poll_read_seed<S>(
-        cx: &mut Context<'_>,
+        cx: &mut Context,
         key: &Key,
         peer_seed: &mut [u8],
         seed_filled: &mut usize,
@@ -346,7 +339,7 @@ impl Reader {
 
     fn poll_read<S>(
         &mut self,
-        cx: &mut Context<'_>,
+        cx: &mut Context,
         stream: &mut S,
         dst: &mut [u8],
         local_seed: &[u8],
@@ -432,7 +425,7 @@ impl AeadDecoder {
             seed_len,
             max_payload,
             state,
-            buf: Vec::with_capacity(INITIAL_BUF_CAP),
+            buf: Vec::with_capacity(consts::STREAM_INITIAL_BUF_CAP),
             filled: 0,
             pos: 0,
             cap: 0,
@@ -461,7 +454,7 @@ impl AeadDecoder {
 
     fn poll_read_exact<S>(
         &mut self,
-        cx: &mut Context<'_>,
+        cx: &mut Context,
         stream: &mut S,
         len: usize,
     ) -> Poll<io::Result<usize>>
@@ -490,7 +483,7 @@ impl AeadDecoder {
 
     fn poll_next_record<S>(
         &mut self,
-        cx: &mut Context<'_>,
+        cx: &mut Context,
         stream: &mut S,
         dec: &mut Decryptor,
         local_seed: &[u8],
@@ -589,7 +582,6 @@ struct Writer {
     started: bool,
     buf: BytesMut,
     pos: usize,
-    cap: usize,
     max_payload: usize,
     encoder: Encoder,
 }
@@ -613,9 +605,8 @@ impl Writer {
         Self {
             enc: key.encryptor(),
             started: false,
-            buf: BytesMut::with_capacity(INITIAL_BUF_CAP),
+            buf: BytesMut::with_capacity(consts::STREAM_INITIAL_BUF_CAP),
             pos: 0,
-            cap: 0,
             max_payload: method.max_payload_len(),
             encoder,
         }
@@ -625,12 +616,12 @@ impl Writer {
         self.enc.seed()
     }
 
-    fn poll_drain<S>(&mut self, cx: &mut Context<'_>, stream: &mut S) -> Poll<io::Result<()>>
+    fn poll_drain<S>(&mut self, cx: &mut Context, stream: &mut S) -> Poll<io::Result<()>>
     where
         S: AsyncWrite + Unpin + ?Sized,
     {
-        while self.pos < self.cap {
-            let n = ready!(Pin::new(&mut *stream).poll_write(cx, &self.buf[self.pos..self.cap]))?;
+        while self.pos < self.buf.len() {
+            let n = ready!(Pin::new(&mut *stream).poll_write(cx, &self.buf[self.pos..]))?;
             if n == 0 {
                 return Poll::Ready(Err(io::Error::new(
                     io::ErrorKind::WriteZero,
@@ -638,6 +629,10 @@ impl Writer {
                 )));
             }
             self.pos += n;
+        }
+        if !self.buf.is_empty() {
+            self.buf.clear();
+            self.pos = 0;
         }
         Poll::Ready(Ok(()))
     }
@@ -656,47 +651,49 @@ impl Writer {
                 self.buf.put_slice(payload);
                 self.enc.seal_in_place(&mut self.buf[seed_len..])
             }
-            Encoder::Aead { tag_len } => seal_block(&mut self.buf, &mut self.enc, tag_len, |out| {
-                out.put_u16(payload.len() as u16);
-                Ok(())
-            })
-            .and_then(|()| {
-                seal_block(&mut self.buf, &mut self.enc, tag_len, |out| {
-                    out.put_slice(payload);
+            Encoder::Aead { tag_len } => self
+                .seal_block(tag_len, |out| {
+                    out.put_u16(payload.len() as u16);
                     Ok(())
                 })
-            }),
+                .and_then(|()| {
+                    self.seal_block(tag_len, |out| {
+                        out.put_slice(payload);
+                        Ok(())
+                    })
+                }),
             Encoder::Aead2022Header {
                 tag_len,
                 stream_type,
-            } => seal_block(&mut self.buf, &mut self.enc, tag_len, |out| {
-                stream_type.encode_header(out, payload.len(), peer_seed)
-            })
-            .and_then(|()| {
-                seal_block(&mut self.buf, &mut self.enc, tag_len, |out| {
-                    out.put_slice(payload);
-                    Ok(())
+            } => self
+                .seal_block(tag_len, |out| {
+                    stream_type.encode_header(out, payload.len(), peer_seed)
                 })
-            })
-            .map(|()| {
-                self.encoder = Encoder::Aead { tag_len };
-            }),
+                .and_then(|()| {
+                    self.seal_block(tag_len, |out| {
+                        out.put_slice(payload);
+                        Ok(())
+                    })
+                })
+                .map(|()| {
+                    self.encoder = Encoder::Aead { tag_len };
+                }),
         };
 
         if let Err(err) = res {
             self.buf.clear();
+            self.pos = 0;
             return Err(err);
         }
 
         self.started = true;
         self.pos = 0;
-        self.cap = self.buf.len();
         Ok(())
     }
 
     fn poll_write<S>(
         &mut self,
-        cx: &mut Context<'_>,
+        cx: &mut Context,
         stream: &mut S,
         src: &[u8],
         peer_seed: Option<&[u8]>,
@@ -717,32 +714,24 @@ impl Writer {
         }
     }
 
-    fn poll_flush<S>(&mut self, cx: &mut Context<'_>, stream: &mut S) -> Poll<io::Result<()>>
+    fn poll_flush<S>(&mut self, cx: &mut Context, stream: &mut S) -> Poll<io::Result<()>>
     where
         S: AsyncWrite + Unpin + ?Sized,
     {
         ready!(self.poll_drain(cx, stream))?;
         Pin::new(stream).poll_flush(cx)
     }
-}
 
-fn seal_block(
-    out: &mut BytesMut,
-    enc: &mut Encryptor,
-    tag_len: usize,
-    write_body: impl FnOnce(&mut BytesMut) -> io::Result<()>,
-) -> io::Result<()> {
-    let start = out.len();
-    write_body(out)?;
-    out.resize(out.len() + tag_len, 0u8);
-    enc.seal_in_place(&mut out[start..])
-}
-
-fn unix_timestamp() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
+    fn seal_block(
+        &mut self,
+        tag_len: usize,
+        write_body: impl FnOnce(&mut BytesMut) -> io::Result<()>,
+    ) -> io::Result<()> {
+        let start = self.buf.len();
+        write_body(&mut self.buf)?;
+        self.buf.resize(self.buf.len() + tag_len, 0u8);
+        self.enc.seal_in_place(&mut self.buf[start..])
+    }
 }
 
 #[cfg(test)]
@@ -752,13 +741,15 @@ mod tests {
     use futures_util::io::Cursor;
     use futures_util::{AsyncReadExt, AsyncWriteExt};
 
+    use std::time::Duration;
+
     use super::*;
     use crate::addr::Address;
     use crate::cipher::Method;
     use crate::tcp::read_target_header;
 
     fn server_stream<S>(key: Key, stream: S) -> CryptoStream<S> {
-        CryptoStream::server_with_filter(key, stream, None)
+        CryptoStream::server(key, stream, None)
     }
 
     #[derive(Default)]
@@ -771,7 +762,7 @@ mod tests {
     impl AsyncWrite for LimitedWriter {
         fn poll_write(
             mut self: Pin<&mut Self>,
-            _: &mut Context<'_>,
+            _: &mut Context,
             buf: &[u8],
         ) -> Poll<io::Result<usize>> {
             if self.remaining == 0 {
@@ -783,11 +774,11 @@ mod tests {
             Poll::Ready(Ok(n))
         }
 
-        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+        fn poll_flush(self: Pin<&mut Self>, _: &mut Context) -> Poll<io::Result<()>> {
             Poll::Ready(Ok(()))
         }
 
-        fn poll_close(mut self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+        fn poll_close(mut self: Pin<&mut Self>, _: &mut Context) -> Poll<io::Result<()>> {
             self.closed = true;
             Poll::Ready(Ok(()))
         }
@@ -802,7 +793,7 @@ mod tests {
     impl AsyncRead for DripReader {
         fn poll_read(
             mut self: Pin<&mut Self>,
-            cx: &mut Context<'_>,
+            cx: &mut Context,
             buf: &mut [u8],
         ) -> Poll<io::Result<usize>> {
             if self.pos >= self.wire.len() {
@@ -828,7 +819,7 @@ mod tests {
     impl AsyncRead for MockDuplex {
         fn poll_read(
             mut self: Pin<&mut Self>,
-            cx: &mut Context<'_>,
+            cx: &mut Context,
             buf: &mut [u8],
         ) -> Poll<io::Result<usize>> {
             Pin::new(&mut self.inbound).poll_read(cx, buf)
@@ -838,18 +829,18 @@ mod tests {
     impl AsyncWrite for MockDuplex {
         fn poll_write(
             mut self: Pin<&mut Self>,
-            _: &mut Context<'_>,
+            _: &mut Context,
             buf: &[u8],
         ) -> Poll<io::Result<usize>> {
             self.outbound.extend_from_slice(buf);
             Poll::Ready(Ok(buf.len()))
         }
 
-        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+        fn poll_flush(self: Pin<&mut Self>, _: &mut Context) -> Poll<io::Result<()>> {
             Poll::Ready(Ok(()))
         }
 
-        fn poll_close(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+        fn poll_close(self: Pin<&mut Self>, _: &mut Context) -> Poll<io::Result<()>> {
             Poll::Ready(Ok(()))
         }
     }
@@ -860,34 +851,15 @@ mod tests {
         first: &[u8],
         follow_ups: &[&[u8]],
     ) -> Vec<u8> {
-        let tag_len = key.method().tag_len();
-        let mut enc = key.encryptor();
-        let mut wire = BytesMut::new();
-        wire.put_slice(enc.seed());
-
-        seal_block(&mut wire, &mut enc, tag_len, |out| {
-            StreamType::Response.encode_header(out, first.len(), Some(req_salt))
-        })
-        .unwrap();
-        seal_block(&mut wire, &mut enc, tag_len, |out| {
-            out.put_slice(first);
-            Ok(())
-        })
-        .unwrap();
-
+        let mut writer = Writer::new(key, StreamType::Response);
+        let mut wire = Vec::new();
+        writer.encode_chunk(first, Some(req_salt)).unwrap();
+        wire.extend_from_slice(&writer.buf);
         for chunk in follow_ups {
-            seal_block(&mut wire, &mut enc, tag_len, |out| {
-                out.put_u16(chunk.len() as u16);
-                Ok(())
-            })
-            .unwrap();
-            seal_block(&mut wire, &mut enc, tag_len, |out| {
-                out.put_slice(chunk);
-                Ok(())
-            })
-            .unwrap();
+            writer.encode_chunk(chunk, None).unwrap();
+            wire.extend_from_slice(&writer.buf);
         }
-        wire.to_vec()
+        wire
     }
 
     async fn client_wire(key: &Key, chunks: &[&[u8]]) -> Vec<u8> {
@@ -1152,16 +1124,17 @@ mod tests {
 
         awak::block_on(async {
             for bad_len in [0u16, 0x4000u16] {
-                let mut enc = key.encryptor();
-                let mut wire = BytesMut::new();
-                wire.put_slice(enc.seed());
-                seal_block(&mut wire, &mut enc, tag_len, |out| {
-                    out.put_u16(bad_len);
-                    Ok(())
-                })
-                .unwrap();
+                let mut writer = Writer::new(&key, StreamType::Request);
+                let seed = writer.local_seed().to_vec();
+                writer.buf.put_slice(&seed);
+                writer
+                    .seal_block(tag_len, |out| {
+                        out.put_u16(bad_len);
+                        Ok(())
+                    })
+                    .unwrap();
 
-                let mut reader = server_stream(key.clone(), Cursor::new(wire.to_vec()));
+                let mut reader = server_stream(key.clone(), Cursor::new(writer.buf.to_vec()));
                 let err = reader.read(&mut [0u8; 16]).await.unwrap_err();
                 assert_eq!(err.kind(), io::ErrorKind::InvalidData, "len={bad_len:#x}");
             }
@@ -1234,7 +1207,7 @@ mod tests {
                 let mut corrupted = client_wire.clone();
                 let seed_len = method.seed_len();
                 corrupted[seed_len] ^= 0xff;
-                let mut bad_server = CryptoStream::server_with_filter(
+                let mut bad_server = CryptoStream::server(
                     key.clone(),
                     Cursor::new(corrupted),
                     Some(Arc::clone(&filter)),
@@ -1242,7 +1215,7 @@ mod tests {
                 assert!(bad_server.read(&mut [0u8; 16]).await.is_err());
 
                 // 2) First authentic delivery succeeds and records the request salt.
-                let mut ok_server = CryptoStream::server_with_filter(
+                let mut ok_server = CryptoStream::server(
                     key.clone(),
                     Cursor::new(client_wire.clone()),
                     Some(Arc::clone(&filter)),
@@ -1253,7 +1226,7 @@ mod tests {
 
                 // 3) Replaying the exact same authentic stream is rejected immediately.
                 let mut replay_server =
-                    CryptoStream::server_with_filter(key, Cursor::new(client_wire), Some(filter));
+                    CryptoStream::server(key, Cursor::new(client_wire), Some(filter));
                 let err = replay_server.read(&mut [0u8; 16]).await.unwrap_err();
                 assert_eq!(err.kind(), io::ErrorKind::InvalidData);
             }
@@ -1274,11 +1247,11 @@ mod tests {
         );
 
         // After 1 rotation (60s), `salt` moves to `previous` and is STILL rejected.
-        let t1 = t0 + SALT_ROTATE_INTERVAL + Duration::from_secs(5);
+        let t1 = t0 + consts::AEAD2022_SALT_ROTATE_INTERVAL + Duration::from_secs(5);
         assert!(filter.check_and_insert(&salt, t1).is_err());
 
         // After 2 rotations (120s+), `previous` is cleared (timestamp check already rejects >30s).
-        let t2 = t0 + SALT_ROTATE_INTERVAL * 2 + Duration::from_secs(5);
+        let t2 = t0 + consts::AEAD2022_SALT_ROTATE_INTERVAL * 2 + Duration::from_secs(5);
         filter.check_and_insert(&salt, t2).unwrap();
     }
 }

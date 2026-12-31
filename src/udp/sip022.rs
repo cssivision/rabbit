@@ -5,20 +5,11 @@ use std::collections::hash_map::Entry;
 use std::io;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use crate::addr::Address;
-use crate::cipher::{AeadCipher, BlockCipher, Key, Method, TAG_LEN};
-
-const TIMESTAMP_MAX_DIFF: u64 = 30;
-const AES_HEADER_LEN: usize = 16;
-const CHACHA_NONCE_LEN: usize = 24;
-
-const BLOCK_BIT_LOG: u32 = 6;
-const RING_BLOCKS: u64 = 128;
-const WINDOW_SIZE: u64 = (RING_BLOCKS - 1) * (1 << BLOCK_BIT_LOG);
-const BLOCK_MASK: u64 = RING_BLOCKS - 1;
-const BIT_MASK: u64 = (1 << BLOCK_BIT_LOG) - 1;
+use crate::cipher::{AeadCipher, BlockCipher, Key, Method, unix_secs};
+use crate::consts;
 
 #[derive(Clone, Copy)]
 enum Header {
@@ -64,7 +55,7 @@ impl Header {
 
         let ts = take_u64(&mut cursor)?;
         let diff = unix_secs().abs_diff(ts);
-        if diff > TIMESTAMP_MAX_DIFF {
+        if diff > consts::AEAD2022_MAX_TIME_DIFF_SECS {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!("invalid timestamp, clock skew {diff}s"),
@@ -138,20 +129,20 @@ impl Cipher {
         dst.clear();
         match self {
             Self::XChaCha(aead) => {
-                dst.reserve(CHACHA_NONCE_LEN + 16 + body_len + TAG_LEN);
-                dst.resize(CHACHA_NONCE_LEN, 0);
-                rand::fill(&mut dst[..CHACHA_NONCE_LEN]);
+                dst.reserve(consts::SIP022_CHACHA_NONCE_LEN + 16 + body_len + consts::AEAD_TAG_LEN);
+                dst.resize(consts::SIP022_CHACHA_NONCE_LEN, 0);
+                rand::fill(&mut dst[..consts::SIP022_CHACHA_NONCE_LEN]);
                 dst.extend_from_slice(&session_id.to_be_bytes());
                 dst.extend_from_slice(&packet_id.to_be_bytes());
                 header.encode(dst, addr, payload);
-                dst.resize(dst.len() + TAG_LEN, 0);
+                dst.resize(dst.len() + consts::AEAD_TAG_LEN, 0);
 
-                let (nonce, body) = dst.split_at_mut(CHACHA_NONCE_LEN);
+                let (nonce, body) = dst.split_at_mut(consts::SIP022_CHACHA_NONCE_LEN);
                 aead.seal_in_place(nonce, body)
             }
             Self::AesGcm { header: block, .. } => {
-                dst.reserve(AES_HEADER_LEN + body_len + TAG_LEN);
-                let mut hdr = [0u8; AES_HEADER_LEN];
+                dst.reserve(consts::SIP022_AES_HEADER_LEN + body_len + consts::AEAD_TAG_LEN);
+                let mut hdr = [0u8; consts::SIP022_AES_HEADER_LEN];
                 hdr[..8].copy_from_slice(&session_id.to_be_bytes());
                 hdr[8..].copy_from_slice(&packet_id.to_be_bytes());
                 let mut nonce = [0u8; 12];
@@ -160,11 +151,11 @@ impl Cipher {
 
                 dst.extend_from_slice(&hdr);
                 header.encode(dst, addr, payload);
-                dst.resize(dst.len() + TAG_LEN, 0);
+                dst.resize(dst.len() + consts::AEAD_TAG_LEN, 0);
 
                 subkey
                     .expect("AES-GCM requires session subkey")
-                    .seal_in_place(&nonce, &mut dst[AES_HEADER_LEN..])
+                    .seal_in_place(&nonce, &mut dst[consts::SIP022_AES_HEADER_LEN..])
             }
         }
     }
@@ -177,13 +168,18 @@ impl Cipher {
     ) -> io::Result<Opened<'a>> {
         match self {
             Self::XChaCha(aead) => {
-                if packet.len() < CHACHA_NONCE_LEN + 16 + header.fixed_len() + TAG_LEN {
+                if packet.len()
+                    < consts::SIP022_CHACHA_NONCE_LEN
+                        + 16
+                        + header.fixed_len()
+                        + consts::AEAD_TAG_LEN
+                {
                     return Err(io::Error::new(
                         io::ErrorKind::UnexpectedEof,
                         "packet too short",
                     ));
                 }
-                let (nonce, body) = packet.split_at_mut(CHACHA_NONCE_LEN);
+                let (nonce, body) = packet.split_at_mut(consts::SIP022_CHACHA_NONCE_LEN);
                 let plain_len = aead.open_in_place(nonce, body)?;
                 let mut cursor = &body[..plain_len];
                 let session_id = take_u64(&mut cursor)?;
@@ -195,14 +191,16 @@ impl Cipher {
                 key,
                 header: block_cipher,
             } => {
-                if packet.len() < AES_HEADER_LEN + header.fixed_len() + TAG_LEN {
+                if packet.len()
+                    < consts::SIP022_AES_HEADER_LEN + header.fixed_len() + consts::AEAD_TAG_LEN
+                {
                     return Err(io::Error::new(
                         io::ErrorKind::UnexpectedEof,
                         "packet too short",
                     ));
                 }
-                let (hdr, body) = packet.split_at_mut(AES_HEADER_LEN);
-                let mut block = [0u8; AES_HEADER_LEN];
+                let (hdr, body) = packet.split_at_mut(consts::SIP022_AES_HEADER_LEN);
+                let mut block = [0u8; consts::SIP022_AES_HEADER_LEN];
                 block.copy_from_slice(hdr);
                 block_cipher.decrypt(&mut block);
                 let session_id = u64::from_be_bytes(block[..8].try_into().unwrap());
@@ -394,7 +392,7 @@ impl Server {
             .ok_or_else(|| io::Error::other("missing SIP022 session"))
     }
 
-    pub(super) fn sweep_idle(&mut self, now: Instant, idle: Duration) {
+    pub(super) fn sweep(&mut self, now: Instant, idle: Duration) {
         self.sessions.retain(|_, s| {
             Arc::strong_count(&s.sealer) > 1 || now.saturating_duration_since(s.last_active) < idle
         });
@@ -435,13 +433,6 @@ fn take_u64(cursor: &mut &[u8]) -> io::Result<u64> {
     Ok(u64::from_be_bytes(take_array(cursor)?))
 }
 
-fn unix_secs() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
-}
-
 fn random_session_id() -> u64 {
     let mut buf = [0u8; 8];
     rand::fill(&mut buf[..]);
@@ -452,14 +443,14 @@ fn random_session_id() -> u64 {
 /// Sliding replay window over 64-bit SIP022 packet IDs.
 struct PacketWindow {
     last: u64,
-    ring: [u64; RING_BLOCKS as usize],
+    ring: [u64; consts::SIP022_RING_BLOCKS as usize],
 }
 
 impl PacketWindow {
     fn new() -> Self {
         Self {
             last: 0,
-            ring: [0; RING_BLOCKS as usize],
+            ring: [0; consts::SIP022_RING_BLOCKS as usize],
         }
     }
 
@@ -484,20 +475,20 @@ impl PacketWindow {
             return false;
         }
 
-        let mut index_block = packet_id >> BLOCK_BIT_LOG;
+        let mut index_block = packet_id >> consts::SIP022_BLOCK_BIT_LOG;
         if packet_id > self.last {
-            let current = self.last >> BLOCK_BIT_LOG;
-            let diff = (index_block - current).min(RING_BLOCKS);
+            let current = self.last >> consts::SIP022_BLOCK_BIT_LOG;
+            let diff = (index_block - current).min(consts::SIP022_RING_BLOCKS);
             for d in 1..=diff {
-                self.ring[((current + d) & BLOCK_MASK) as usize] = 0;
+                self.ring[((current + d) & consts::SIP022_BLOCK_MASK) as usize] = 0;
             }
             self.last = packet_id;
-        } else if self.last - packet_id > WINDOW_SIZE {
+        } else if self.last - packet_id > consts::SIP022_WINDOW_SIZE {
             return false;
         }
 
-        index_block &= BLOCK_MASK;
-        let index_bit = packet_id & BIT_MASK;
+        index_block &= consts::SIP022_BLOCK_MASK;
+        let index_bit = packet_id & consts::SIP022_BIT_MASK;
         let old = self.ring[index_block as usize];
         let new = old | (1 << index_bit);
         self.ring[index_block as usize] = new;
@@ -616,7 +607,7 @@ mod tests {
         assert_eq!(server.sessions[&sid_a].last_active, t0);
 
         // Sweep with a 15s idle window: sid_a (idle 10s) stays, sid_b (idle 20s) is evicted.
-        server.sweep_idle(t1, Duration::from_secs(15));
+        server.sweep(t1, Duration::from_secs(15));
         assert!(!server.sessions.contains_key(&sid_b));
         assert!(server.sessions.contains_key(&sid_a));
         assert!(server.open(&mut pkt_a.clone(), t1).is_err());
@@ -626,12 +617,12 @@ mod tests {
         let mut reply = seal_vec(&outbound, &target, b"pong");
         assert_eq!(opener_a.open(&mut reply).unwrap().1, b"pong");
 
-        server.sweep_idle(t1, Duration::from_secs(5));
+        server.sweep(t1, Duration::from_secs(5));
         assert!(server.sessions.contains_key(&sid_a));
 
         // Once all flows release the handle, sweeping with a 5s window evicts sid_a.
         drop(outbound);
-        server.sweep_idle(t1, Duration::from_secs(5));
+        server.sweep(t1, Duration::from_secs(5));
         assert!(!server.sessions.contains_key(&sid_a));
     }
 }

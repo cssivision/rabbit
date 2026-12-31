@@ -1,16 +1,15 @@
 use std::io;
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use awak::net::{TcpListener, TcpStream};
 use awak::time::timeout;
 
 use super::{CryptoStream, SaltFilter, is_transient_accept_error, read_target_header, tunnel};
 use crate::cipher::Key;
+use crate::consts;
 use crate::net::bind_tcp;
-
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(1);
 
 pub(crate) async fn serve(local_addr: SocketAddr, key: Key) -> io::Result<()> {
     let listener = bind_tcp(local_addr)?;
@@ -53,7 +52,7 @@ impl Relay {
             let key = self.key.clone();
             let salt_filter = self.salt_filter.clone();
             awak::spawn(async move {
-                if let Err(e) = Self::tunnel(key, socket, salt_filter).await {
+                if let Err(e) = Self::serve_conn(key, socket, salt_filter).await {
                     log::error!("failed to proxy; error={e}");
                 }
             })
@@ -61,14 +60,14 @@ impl Relay {
         }
     }
 
-    async fn tunnel(
+    async fn serve_conn(
         key: Key,
         mut client: TcpStream,
         salt_filter: Option<Arc<SaltFilter>>,
     ) -> io::Result<(u64, u64)> {
         let method = key.method();
         let max_payload = method.max_payload_len();
-        let mut stream = CryptoStream::server_with_filter(key, &mut client, salt_filter);
+        let mut stream = CryptoStream::server(key, &mut client, salt_filter);
 
         let target = read_target_header(&mut stream, method.is_aead2022()).await?;
         log::debug!("proxy to address: {target}");
@@ -76,7 +75,7 @@ impl Relay {
         let addr = target.resolve().await?;
         log::debug!("resolved target {target} -> {addr}");
 
-        let mut upstream = timeout(CONNECT_TIMEOUT, TcpStream::connect(addr))
+        let mut upstream = timeout(consts::TCP_CONNECT_TIMEOUT, TcpStream::connect(addr))
             .await
             .map_err(|e| io::Error::other(format!("connect timeout: {e:?}")))?
             .map_err(|e| io::Error::other(format!("connect fail: {e:?}")))?;

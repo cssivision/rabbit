@@ -7,17 +7,17 @@ use ctr::Ctr128BE;
 
 use super::{CipherCore, Direction, Method};
 
-struct CfbEnc<C: BlockCipherEncrypt>(cfb_mode::BufEncryptor<C>);
-struct CfbDec<C: BlockCipherEncrypt>(cfb_mode::BufDecryptor<C>);
+struct CfbEncryptor<C: BlockCipherEncrypt>(cfb_mode::BufEncryptor<C>);
+struct CfbDecryptor<C: BlockCipherEncrypt>(cfb_mode::BufDecryptor<C>);
 
-impl<C: BlockCipherEncrypt + Send + Sync> CipherCore for CfbEnc<C> {
+impl<C: BlockCipherEncrypt + Send + Sync> CipherCore for CfbEncryptor<C> {
     fn apply(&mut self, data: &mut [u8]) -> io::Result<()> {
         self.0.encrypt(data);
         Ok(())
     }
 }
 
-impl<C: BlockCipherEncrypt + Send + Sync> CipherCore for CfbDec<C> {
+impl<C: BlockCipherEncrypt + Send + Sync> CipherCore for CfbDecryptor<C> {
     fn apply(&mut self, data: &mut [u8]) -> io::Result<()> {
         self.0.decrypt(data);
         Ok(())
@@ -56,11 +56,11 @@ where
     C: BlockCipherEncrypt + KeyInit + Send + Sync + 'static,
 {
     match dir {
-        Direction::Seal => Box::new(CfbEnc(
+        Direction::Seal => Box::new(CfbEncryptor(
             cfb_mode::BufEncryptor::<C>::new_from_slices(key, iv)
                 .expect("invalid CFB key/iv length"),
         )),
-        Direction::Open => Box::new(CfbDec(
+        Direction::Open => Box::new(CfbDecryptor(
             cfb_mode::BufDecryptor::<C>::new_from_slices(key, iv)
                 .expect("invalid CFB key/iv length"),
         )),

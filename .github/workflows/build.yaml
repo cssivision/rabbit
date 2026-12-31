@@ -11,30 +11,57 @@ env:
 
 jobs:
   build:
-
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest]
+        os: [ubuntu-latest, macos-latest]
         rust: [stable]
 
     steps:
-    - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
 
-    - name: Install latest ${{ matrix.rust }}
-      uses: dtolnay/rust-toolchain@stable
-      with:
-        components: clippy
+      - name: Install latest ${{ matrix.rust }}
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
 
-    - name: Build
-      run: cargo build --verbose
+      - name: Build
+        run: cargo build --verbose
 
-    - name: Test
-      run: cargo test --verbose
+      - name: Test
+        run: cargo test --verbose
 
-    - name: Clippy
-      run: cargo clippy -- -D warnings
+      - name: Clippy
+        run: cargo clippy --all-targets -- -D warnings
+
+  ios:
+    runs-on: macos-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [aarch64-apple-ios, aarch64-apple-ios-sim]
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install latest stable Rust (${{ matrix.target }})
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+          components: clippy
+
+      - name: Check C header and modulemap
+        run: clang -fsyntax-only -fmodules -fmodule-map-file=include/module.modulemap -Wall -Wextra -pedantic -std=c11 include/rabbit.h
+
+      - name: Build staticlib (${{ matrix.target }})
+        run: cargo build --verbose --lib --target ${{ matrix.target }}
+
+      - name: Build unit tests (${{ matrix.target }})
+        run: cargo test --verbose --lib --no-run --target ${{ matrix.target }}
+
+      - name: Clippy (${{ matrix.target }})
+        run: cargo clippy --lib --target ${{ matrix.target }} -- -D warnings
 
   fmt:
     name: fmt

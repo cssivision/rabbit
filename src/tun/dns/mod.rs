@@ -1,10 +1,9 @@
-mod fakeip;
+mod fake_ip;
 
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::str::FromStr;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 
 use dns_resolver::{ResolvConf, Resolver, ServerConf, Transport};
 use domain::base::Ttl;
@@ -16,33 +15,15 @@ use domain::base::question::Question;
 use domain::base::rdata::ComposeRecordData;
 use domain::rdata::{A, Aaaa, Ptr};
 
-use crate::net::Connector;
-pub(super) use fakeip::FakeIpPool;
-
-const DNS_TTL_FAKE_IP: u32 = 1;
-const DNS_TTL_LOCAL: u32 = 60;
-const EDNS_UDP_PAYLOAD: u16 = 1232;
-const UPSTREAM_TIMEOUT: Duration = Duration::from_secs(2);
-
-/// Built-in `always-real-ip` patterns: domains that break when given a Fake-IP
-/// (NTP bootstrap before tunnel is up, Captive Portal probes, APNs, local login callbacks).
-const DEFAULT_ALWAYS_REAL_IP: &[&str] = &[
-    "time.*.com",
-    "time*.apple.com",
-    "time.*.apple.com",
-    "ntp.*.com",
-    "+.pool.ntp.org",
-    "captive.apple.com",
-    "+.msftconnecttest.com",
-    "+.msftncsi.com",
-    "+.push.apple.com",
-    "localhost.ptlogin2.qq.com",
-];
+use super::rule::has_domain_suffix;
+use crate::consts;
+use crate::net::{Connector, canonical_addr};
+pub(super) use fake_ip::FakeIpPool;
 
 /// Transport-agnostic Fake-IP DNS engine serving both UDP `:53` and virtual-DNS TCP `:53`.
 pub(super) struct DnsEngine {
     pool: Arc<FakeIpPool>,
-    always_real_ip: Vec<DomainRule>,
+    always_real_ip: Vec<DomainPattern>,
     connector: Connector,
     fallback: SocketAddr,
     upstream: Mutex<(Vec<SocketAddr>, Resolver<Connector>)>,
@@ -50,10 +31,10 @@ pub(super) struct DnsEngine {
 
 impl DnsEngine {
     pub(super) fn new(pool: Arc<FakeIpPool>, connector: Connector, upstream: SocketAddr) -> Self {
-        let fallback = SocketAddr::new(upstream.ip().to_canonical(), upstream.port());
-        let always_real_ip = DEFAULT_ALWAYS_REAL_IP
+        let fallback = canonical_addr(upstream);
+        let always_real_ip = consts::DEFAULT_ALWAYS_REAL_IP
             .iter()
-            .filter_map(|r| DomainRule::parse(r))
+            .filter_map(|r| DomainPattern::parse(r))
             .collect();
         let servers = vec![fallback];
         let resolver = Self::build_resolver(&servers, &connector);
@@ -83,16 +64,17 @@ impl DnsEngine {
         Ok(valid)
     }
 
-    /// Updates physical DHCP/system DNS servers (filtering unusable addresses and our own
-    /// Fake-IP range) while retaining `fallback` at the tail.
-    #[allow(dead_code)] // Driven by `src/tun/route.rs` in Module 5.
-    pub(super) fn set_upstreams(&self, ips: &[IpAddr]) {
+    /// Updates physical DHCP/system DNS servers (filtering unusable addresses, our own
+    /// Fake-IP range, and IPv6 servers when `ipv6_enabled` is false) while retaining `fallback`
+    /// at the tail.
+    pub(super) fn set_upstreams(&self, ips: &[IpAddr], ipv6_enabled: bool) {
         let mut next = Vec::with_capacity(ips.len() + 1);
         for &raw in ips {
             let ip = raw.to_canonical();
             if ip.is_unspecified()
                 || ip.is_loopback()
                 || ip.is_multicast()
+                || (!ipv6_enabled && ip.is_ipv6())
                 || self.pool.contains(ip)
                 || matches!(ip, IpAddr::V6(v6) if v6.is_unicast_link_local())
             {
@@ -103,7 +85,9 @@ impl DnsEngine {
                 next.push(addr);
             }
         }
-        if !next.contains(&self.fallback) {
+        if (ipv6_enabled || self.fallback.is_ipv4() || next.is_empty())
+            && !next.contains(&self.fallback)
+        {
             next.push(self.fallback);
         }
 
@@ -111,12 +95,14 @@ impl DnsEngine {
         if state.0 != next {
             let resolver = Self::build_resolver(&next, &self.connector);
             *state = (next, resolver);
+        } else {
+            state.1.clear_cache();
         }
     }
 
     fn build_resolver(servers: &[SocketAddr], connector: &Connector) -> Resolver<Connector> {
         let mut conf = ResolvConf::new();
-        conf.options.timeout = UPSTREAM_TIMEOUT;
+        conf.options.timeout = consts::DNS_UPSTREAM_TIMEOUT;
         conf.options.attempts = 1;
         for &addr in servers {
             conf.servers.push(ServerConf::new(addr, Transport::Udp));
@@ -181,19 +167,19 @@ impl DnsEngine {
         }
 
         // RFC 6761 §6.3: `localhost` / `*.localhost` always resolves to loopback locally.
-        if Self::has_domain_suffix(host, "localhost") {
+        if has_domain_suffix(host, "localhost") {
             return Some(match qtype {
-                Rtype::A => reply.record(DNS_TTL_LOCAL, A::new(Ipv4Addr::LOCALHOST)),
-                Rtype::AAAA => reply.record(DNS_TTL_LOCAL, Aaaa::new(Ipv6Addr::LOCALHOST)),
+                Rtype::A => reply.record(consts::DNS_LOCAL_TTL_SECS, A::new(Ipv4Addr::LOCALHOST)),
+                Rtype::AAAA => {
+                    reply.record(consts::DNS_LOCAL_TTL_SECS, Aaaa::new(Ipv6Addr::LOCALHOST))
+                }
                 _ => reply.empty(Rcode::NOERROR),
             });
         }
 
         // RFC 6761 §6.4 `.invalid` and RFC 9462 `resolver.arpa` (DDR): block locally so
         // macOS 14+ never upgrades to upstream DoH/DoT and bypasses `:53` interception.
-        if Self::has_domain_suffix(host, "invalid")
-            || Self::has_domain_suffix(host, "resolver.arpa")
-        {
+        if has_domain_suffix(host, "invalid") || has_domain_suffix(host, "resolver.arpa") {
             return Some(reply.empty(Rcode::NXDOMAIN));
         }
 
@@ -202,7 +188,9 @@ impl DnsEngine {
             && self.pool.contains(ip)
         {
             return Some(match self.pool.peek(ip) {
-                Some(domain) if qtype == Rtype::PTR => reply.ptr(&domain, DNS_TTL_FAKE_IP),
+                Some(domain) if qtype == Rtype::PTR => {
+                    reply.ptr(&domain, consts::DNS_FAKE_IP_TTL_SECS)
+                }
                 Some(_) => reply.empty(Rcode::NOERROR),
                 None => reply.empty(Rcode::NXDOMAIN),
             });
@@ -216,11 +204,11 @@ impl DnsEngine {
                 if qtype == Rtype::A {
                     self.pool
                         .allocate_v4(host)
-                        .map(|ip| reply.record(DNS_TTL_FAKE_IP, A::new(ip)))
+                        .map(|ip| reply.record(consts::DNS_FAKE_IP_TTL_SECS, A::new(ip)))
                 } else {
                     self.pool
                         .allocate_v6(host)
-                        .map(|ip| reply.record(DNS_TTL_FAKE_IP, Aaaa::new(ip)))
+                        .map(|ip| reply.record(consts::DNS_FAKE_IP_TTL_SECS, Aaaa::new(ip)))
                 }
             }
             _ => None,
@@ -262,13 +250,6 @@ impl DnsEngine {
         }
         host.make_ascii_lowercase();
         Some(host)
-    }
-
-    fn has_domain_suffix(host: &str, suffix: &str) -> bool {
-        host == suffix
-            || host
-                .strip_suffix(suffix)
-                .is_some_and(|prefix| prefix.ends_with('.'))
     }
 
     fn parse_reverse_arpa(host: &str) -> Option<IpAddr> {
@@ -361,7 +342,7 @@ impl<N: ToName + Copy> Reply<N> {
     fn finish(&self, mut add: AdditionalBuilder<Vec<u8>>) -> Vec<u8> {
         if self.has_edns {
             add.opt(|opt| {
-                opt.set_udp_payload_size(EDNS_UDP_PAYLOAD);
+                opt.set_udp_payload_size(consts::EDNS_UDP_PAYLOAD_LEN);
                 Ok(())
             })
             .expect("push OPT");
@@ -370,14 +351,14 @@ impl<N: ToName + Copy> Reply<N> {
     }
 }
 
-/// Domain pattern rule supporting exact names, multi-label suffixes (`+.suffix`),
+/// Domain pattern supporting exact names, multi-label suffixes (`+.suffix`),
 /// and single-`*` label wildcards (e.g. `"*"`, `"time*.apple.com"`, `"time.*.com"`).
-struct DomainRule {
+struct DomainPattern {
     any_prefix: bool,
     labels: Vec<String>,
 }
 
-impl DomainRule {
+impl DomainPattern {
     fn parse(raw: &str) -> Option<Self> {
         let norm = raw.trim().trim_end_matches('.').to_ascii_lowercase();
         if norm.is_empty() {
@@ -551,17 +532,20 @@ mod tests {
         (rec.data().addr(), rec.ttl().as_secs())
     }
 
-    fn parse_rules(rules: &[&str]) -> Vec<DomainRule> {
-        rules.iter().filter_map(|r| DomainRule::parse(r)).collect()
+    fn parse_patterns(rules: &[&str]) -> Vec<DomainPattern> {
+        rules
+            .iter()
+            .filter_map(|r| DomainPattern::parse(r))
+            .collect()
     }
 
-    fn matches_any(rules: &[DomainRule], host: &str) -> bool {
+    fn matches_any(rules: &[DomainPattern], host: &str) -> bool {
         rules.iter().any(|r| r.matches(host))
     }
 
     #[test]
-    fn domain_rule_supports_single_label_mid_wildcard_and_svc_prefix() {
-        let rules = parse_rules(DEFAULT_ALWAYS_REAL_IP);
+    fn domain_pattern_supports_single_label_mid_wildcard_and_svc_prefix() {
+        let rules = parse_patterns(consts::DEFAULT_ALWAYS_REAL_IP);
 
         assert!(matches_any(&rules, "time.apple.com"));
         assert!(matches_any(&rules, "time-macos.apple.com"));
@@ -588,7 +572,7 @@ mod tests {
         assert!(matches_any(&rules, "_443._https.time.apple.com"));
         assert!(!matches_any(&rules, "_8443._https.example.com"));
 
-        let custom = parse_rules(&[
+        let custom = parse_patterns(&[
             "*.sub.example",
             "+.multi.example",
             "ntp*.corp.lan",
@@ -604,7 +588,7 @@ mod tests {
         assert!(matches_any(&custom, "aa.example"));
         assert!(matches_any(&custom, "aba.example"));
 
-        let star = parse_rules(&["*"]);
+        let star = parse_patterns(&["*"]);
         assert!(matches_any(&star, "nas"));
         assert!(matches_any(&star, "devbox"));
         assert!(!matches_any(&star, "example.com"));
@@ -628,11 +612,14 @@ mod tests {
                 msg_a.first_question().unwrap().qname().to_string(),
                 "MiXeDcAsE.ExAmPlE"
             );
-            assert_eq!(msg_a.opt().unwrap().udp_payload_size(), EDNS_UDP_PAYLOAD);
+            assert_eq!(
+                msg_a.opt().unwrap().udp_payload_size(),
+                consts::EDNS_UDP_PAYLOAD_LEN
+            );
 
             let (ip1, ttl) = extract_first_a(&resp_a);
             assert_eq!(ip1, Ipv4Addr::new(198, 18, 0, 4));
-            assert_eq!(ttl, DNS_TTL_FAKE_IP);
+            assert_eq!(ttl, consts::DNS_FAKE_IP_TTL_SECS);
 
             // `AAAA` for the same domain shares offset 4 (`fc00::4`) and preserves 0x20 case.
             let q_aaaa = build_query(0x2345, "mIxEdCaSe.eXaMpLe", Rtype::AAAA, Class::IN, true);
@@ -644,7 +631,7 @@ mod tests {
             );
             assert_eq!(
                 extract_first_aaaa(&resp_aaaa),
-                ("fc00::4".parse().unwrap(), DNS_TTL_FAKE_IP)
+                ("fc00::4".parse().unwrap(), consts::DNS_FAKE_IP_TTL_SECS)
             );
 
             let q_a2 = build_query(0x5678, "mixedcase.example", Rtype::A, Class::IN, false);
@@ -856,22 +843,35 @@ mod tests {
 
             let (engine, pool) = make_test_engine(upstream_addr);
 
-            // Verify `set_upstreams` strips unusable addresses and both v4/v6 Fake-IPs.
-            engine.set_upstreams(&[
-                IpAddr::V4(Ipv4Addr::UNSPECIFIED),
-                IpAddr::V4(Ipv4Addr::LOCALHOST),
-                IpAddr::V6(Ipv6Addr::LOCALHOST),
-                IpAddr::V4(Ipv4Addr::new(224, 0, 0, 251)),
-                IpAddr::V6(Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 1)),
-                IpAddr::V4(Ipv4Addr::new(198, 18, 0, 2)),
-                IpAddr::V6(Ipv4Addr::new(198, 18, 0, 9).to_ipv6_mapped()),
-                IpAddr::V6("fc00::2".parse().unwrap()),
-                IpAddr::V6("fc00::dead:beef".parse().unwrap()),
-                IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1)),
-            ]);
+            // Verify `set_upstreams` strips unusable addresses, both v4/v6 Fake-IPs, and IPv6
+            // servers when `ipv6_enabled` is false.
+            engine.set_upstreams(
+                &[
+                    IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+                    IpAddr::V4(Ipv4Addr::LOCALHOST),
+                    IpAddr::V6(Ipv6Addr::LOCALHOST),
+                    IpAddr::V4(Ipv4Addr::new(224, 0, 0, 251)),
+                    IpAddr::V6(Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 1)),
+                    IpAddr::V4(Ipv4Addr::new(198, 18, 0, 2)),
+                    IpAddr::V6(Ipv4Addr::new(198, 18, 0, 9).to_ipv6_mapped()),
+                    IpAddr::V6("fc00::2".parse().unwrap()),
+                    IpAddr::V6("fc00::dead:beef".parse().unwrap()),
+                    IpAddr::V6("2400:3200::1".parse().unwrap()),
+                    IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1)),
+                ],
+                false,
+            );
             assert_eq!(
                 &engine.upstream.lock().unwrap().0,
                 &[SocketAddr::from(([192, 168, 1, 1], 53)), upstream_addr]
+            );
+            engine.set_upstreams(&["2400:3200::1".parse().unwrap()], true);
+            assert_eq!(
+                &engine.upstream.lock().unwrap().0,
+                &[
+                    SocketAddr::from(("2400:3200::1".parse::<IpAddr>().unwrap(), 53)),
+                    upstream_addr
+                ]
             );
 
             // IPv4-mapped IPv6 `fallback` canonicalizes without duplicating in `set_upstreams`.
@@ -879,7 +879,7 @@ mod tests {
                 IpAddr::V6(Ipv4Addr::new(223, 5, 5, 5).to_ipv6_mapped()),
                 53,
             ));
-            mapped_engine.set_upstreams(&[IpAddr::V4(Ipv4Addr::new(223, 5, 5, 5))]);
+            mapped_engine.set_upstreams(&[IpAddr::V4(Ipv4Addr::new(223, 5, 5, 5))], true);
             assert_eq!(
                 &mapped_engine.upstream.lock().unwrap().0,
                 &[SocketAddr::from(([223, 5, 5, 5], 53))]
@@ -918,7 +918,7 @@ mod tests {
             assert_eq!(extract_first_a(&resp_failover), (real_ip, 120));
             refused_task.await;
 
-            engine.set_upstreams(&[]);
+            engine.set_upstreams(&[], true);
 
             // Both `always_real_ip` names and names rejected by `FakeIpPool` (like IPv4 literals)
             // forward to upstream rather than fabricating `NXDOMAIN`.
@@ -1061,6 +1061,41 @@ mod tests {
                 Message::from_octets(&resp_fail).unwrap().header().rcode(),
                 Rcode::SERVFAIL
             );
+
+            // `set_upstreams` with unchanged server list must still flush `DnsCache`.
+            let rotating_udp = UdpSocket::bind("127.0.0.1:0").unwrap();
+            let rotating_addr = rotating_udp.local_addr().unwrap();
+            let rotating_task = awak::spawn(async move {
+                let mut buf = [0u8; 512];
+                let mut a_idx = 0usize;
+                let ips = [
+                    Ipv4Addr::new(198, 51, 100, 1),
+                    Ipv4Addr::new(198, 51, 100, 2),
+                ];
+                while a_idx < ips.len() {
+                    let (n, peer) = rotating_udp.recv_from(&mut buf).await.unwrap();
+                    let req = Message::from_octets(&buf[..n]).unwrap();
+                    let qtype = req.first_question().unwrap().qtype();
+                    let reply = if qtype == Rtype::A {
+                        let ip = ips[a_idx];
+                        a_idx += 1;
+                        build_mock_reply(&buf[..n], false, Some((A::new(ip), 300)))
+                    } else {
+                        build_mock_reply::<A>(&buf[..n], false, None)
+                    };
+                    rotating_udp.send_to(&reply, peer).await.unwrap();
+                }
+            });
+            let (rot_engine, _) = make_test_engine(rotating_addr);
+            let first_ips = rot_engine.resolve_real("split-dns.test").await.unwrap();
+            assert_eq!(first_ips, vec![IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1))]);
+            let cached_ips = rot_engine.resolve_real("split-dns.test").await.unwrap();
+            assert_eq!(cached_ips, vec![IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1))]);
+            // Same fallback upstream (`next == state.0`) -> cache must still be cleared.
+            rot_engine.set_upstreams(&[], true);
+            let second_ips = rot_engine.resolve_real("split-dns.test").await.unwrap();
+            assert_eq!(second_ips, vec![IpAddr::V4(Ipv4Addr::new(198, 51, 100, 2))]);
+            rotating_task.await;
         });
     }
 }

@@ -1,5 +1,3 @@
-#[path = "../support/rabbit.rs"]
-mod rabbit_proc;
 #[path = "../support/mod.rs"]
 mod support;
 
@@ -19,9 +17,8 @@ use rabbit::cipher::Method;
 use rabbit::client::Client;
 use rabbit::config::{self, Mode};
 use rabbit::server::Server;
-use rabbit_proc::RabbitProc;
 use rand::{Rng, SeedableRng, rngs::StdRng};
-
+use support::rabbit::RabbitProc;
 use support::{
     METHODS, bind_tcp_listener, bind_tcp_listener_v6, check_headers, check_payload, password_for,
     reserve_dual_stack, reserve_tcp, send_http_request, serve_http_echo, socks5_connect,
@@ -117,13 +114,12 @@ fn concurrent_multi_stream_bulk_relay() {
             mode: Mode::TcpOnly,
         })?;
         let client = Client::new(&config::Client {
-            local_addr: Some(local_addr),
+            local_addr,
             server_addr: relay_addr,
             password,
             method,
             mode: Mode::TcpOnly,
             udp_associate_addr: None,
-            tun: None,
         })?;
 
         let relay = pin!(async {
@@ -200,22 +196,20 @@ fn domain_target_and_wrong_key_rejection() {
             mode: Mode::TcpOnly,
         })?;
         let good_client = Client::new(&config::Client {
-            local_addr: Some(good_client_addr),
+            local_addr: good_client_addr,
             server_addr: relay_addr,
             password: good_password,
             method,
             mode: Mode::TcpOnly,
             udp_associate_addr: None,
-            tun: None,
         })?;
         let bad_client = Client::new(&config::Client {
-            local_addr: Some(bad_client_addr),
+            local_addr: bad_client_addr,
             server_addr: relay_addr,
             password: bad_password,
             method,
             mode: Mode::TcpOnly,
             udp_associate_addr: None,
-            tun: None,
         })?;
 
         let relay = pin!(async {
@@ -288,8 +282,47 @@ fn domain_target_and_wrong_key_rejection() {
 
 #[test]
 fn cli_binary_end_to_end_tcp_relay() {
+    let bin = env!("CARGO_BIN_EXE_rabbit");
+    assert!(
+        std::process::Command::new(bin)
+            .arg("-h")
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(!std::process::Command::new(bin).status().unwrap().success());
+
     let proc = RabbitProc::start_tcp(Method::Blake3Aes128Gcm, Some(2)).unwrap();
     let client_addr = proc.client_addr;
+
+    // Binding an already-occupied port must fail fast (not hang) and must not log passwords.
+    let dir = support::temp_dir("cli-conflict").unwrap();
+    let cfg_path = dir.join("conflict.toml");
+    let secret = password_for(Method::Blake3Aes128Gcm);
+    std::fs::write(
+        &cfg_path,
+        format!(
+            "[[server]]\nlocal_addr = \"{}\"\npassword = \"{secret}\"\nmethod = \"2022-blake3-aes-128-gcm\"\n",
+            proc.server_addr
+        ),
+    )
+    .unwrap();
+    let conflict = std::process::Command::new(bin)
+        .env("RUST_LOG", "info")
+        .args(["-c", cfg_path.to_str().unwrap()])
+        .output()
+        .unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(!conflict.status.success());
+    let combined_log = format!(
+        "{}{}",
+        String::from_utf8_lossy(&conflict.stdout),
+        String::from_utf8_lossy(&conflict.stderr),
+    );
+    assert!(
+        !combined_log.contains(secret),
+        "CLI logs must never leak password/PSK"
+    );
 
     awak::block_on(timeout(SMOKE_TIMEOUT, async {
         let (target, target_addr) = bind_tcp_listener()?;
@@ -312,13 +345,12 @@ fn tcp_only_listener_rejects_udp_associate() {
             let client_addr = client_port.local_addr()?;
 
             let client = Client::new(&config::Client {
-                local_addr: Some(client_addr),
+                local_addr: client_addr,
                 server_addr: "127.0.0.1:9000".parse().unwrap(),
                 password: password_for(Method::Blake3Aes128Gcm).to_owned(),
                 method: Method::Blake3Aes128Gcm,
                 mode: Mode::TcpOnly,
                 udp_associate_addr: None,
-                tun: None,
             })?;
 
             drop(client_port);
@@ -348,13 +380,12 @@ fn tcp_only_listener_rejects_udp_associate() {
 #[test]
 fn invalid_aead2022_psk_fails_synchronously_in_new() {
     let bad_client = config::Client {
-        local_addr: Some("127.0.0.1:0".parse().unwrap()),
+        local_addr: "127.0.0.1:0".parse().unwrap(),
         server_addr: "127.0.0.1:9000".parse().unwrap(),
         password: "not-a-valid-16b-psk".to_owned(),
         method: Method::Blake3Aes128Gcm,
         mode: Mode::TcpOnly,
         udp_associate_addr: None,
-        tun: None,
     };
     assert!(Client::new(&bad_client).is_err());
 
@@ -404,13 +435,12 @@ fn aead2022_tcp_wire_replay_is_rejected_by_server() {
             mode: Mode::TcpOnly,
         })?;
         let client = Client::new(&config::Client {
-            local_addr: Some(client_addr),
+            local_addr: client_addr,
             server_addr: SocketAddr::V4(tap_addr),
             password,
             method,
             mode: Mode::TcpOnly,
             udp_associate_addr: None,
-            tun: None,
         })?;
 
         let srv_fut = pin!(async {
@@ -537,13 +567,12 @@ async fn run_relay(
         mode: Mode::TcpOnly,
     })?;
     let client = Client::new(&config::Client {
-        local_addr: Some(local_addr),
+        local_addr,
         server_addr: relay_addr,
         password,
         method,
         mode: Mode::TcpOnly,
         udp_associate_addr: None,
-        tun: None,
     })?;
 
     let relay = pin!(async {
@@ -637,13 +666,12 @@ fn ipv6_and_dual_stack_tcp_relay() {
             mode: Mode::TcpOnly,
         })?;
         let client = Client::new(&config::Client {
-            local_addr: Some(cli_bind),
+            local_addr: cli_bind,
             server_addr: srv_v6,
             password,
             method,
             mode: Mode::TcpOnly,
             udp_associate_addr: None,
-            tun: None,
         })?;
 
         let srv_fut = pin!(async {

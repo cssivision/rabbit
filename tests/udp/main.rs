@@ -1,5 +1,3 @@
-#[path = "../support/rabbit.rs"]
-mod rabbit_proc;
 #[path = "../support/mod.rs"]
 mod support;
 
@@ -10,15 +8,15 @@ use std::time::Duration;
 
 use awak::net::{TcpStream, UdpSocket};
 use awak::time::timeout;
+use cfg_if::cfg_if;
 use futures_util::future::{Either, select, try_join, try_join_all};
 use rabbit::addr::Address;
 use rabbit::cipher::Method;
 use rabbit::client::Client;
 use rabbit::config::{self, Mode};
 use rabbit::server::Server;
-use rabbit_proc::RabbitProc;
 use rand::{Rng, SeedableRng, rngs::StdRng};
-
+use support::rabbit::RabbitProc;
 use support::{
     LOOPBACK, LOOPBACK_V6, METHODS, UdpEcho, bind_tcp_listener, password_for, reserve_both,
     reserve_dual_stack, reserve_tcp, reserve_udp, send_http_request, serve_http_echo,
@@ -27,35 +25,20 @@ use support::{
 
 const TEST_TIMEOUT: Duration = Duration::from_secs(15);
 
-#[cfg(any(
-    target_os = "macos",
-    target_os = "freebsd",
-    target_os = "openbsd",
-    target_os = "netbsd"
-))]
-const RELAY_PAYLOAD_SIZES: &[usize] = &[0, 1, 1400, 4096, 8192];
-#[cfg(not(any(
-    target_os = "macos",
-    target_os = "freebsd",
-    target_os = "openbsd",
-    target_os = "netbsd"
-)))]
-const RELAY_PAYLOAD_SIZES: &[usize] = &[0, 1, 1400, 16_384, 32_000];
-
-#[cfg(any(
-    target_os = "macos",
-    target_os = "freebsd",
-    target_os = "openbsd",
-    target_os = "netbsd"
-))]
-const LARGE_DATAGRAM_SIZES: &[usize] = &[4096, 8192];
-#[cfg(not(any(
-    target_os = "macos",
-    target_os = "freebsd",
-    target_os = "openbsd",
-    target_os = "netbsd"
-)))]
-const LARGE_DATAGRAM_SIZES: &[usize] = &[48 * 1024, 60 * 1024];
+cfg_if! {
+    if #[cfg(any(
+        target_os = "macos",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd"
+    ))] {
+        const RELAY_PAYLOAD_SIZES: &[usize] = &[0, 1, 1400, 4096, 8192];
+        const LARGE_DATAGRAM_SIZES: &[usize] = &[4096, 8192];
+    } else {
+        const RELAY_PAYLOAD_SIZES: &[usize] = &[0, 1, 1400, 16_384, 32_000];
+        const LARGE_DATAGRAM_SIZES: &[usize] = &[48 * 1024, 60 * 1024];
+    }
+}
 
 #[test]
 fn udp_relay_across_cipher_families_and_isolates_peers() {
@@ -79,13 +62,12 @@ fn udp_relay_across_cipher_families_and_isolates_peers() {
                 mode: Mode::UdpOnly,
             })?;
             let client = Client::new(&config::Client {
-                local_addr: Some(client_addr),
+                local_addr: client_addr,
                 server_addr,
                 password,
                 method,
                 mode: Mode::TcpAndUdp,
                 udp_associate_addr: None,
-                tun: None,
             })?;
 
             let srv_fut = pin!(async {
@@ -303,13 +285,12 @@ fn udp_wire_replays_are_dropped_in_both_directions() {
             mode: Mode::UdpOnly,
         })?;
         let client = Client::new(&config::Client {
-            local_addr: Some(client_addr),
+            local_addr: client_addr,
             server_addr: mitm_addr,
             password,
             method,
             mode: Mode::UdpOnly,
             udp_associate_addr: None,
-            tun: None,
         })?;
 
         let mitm_fut = pin!(async {
@@ -387,13 +368,12 @@ fn udp_corrupt_and_wrong_key_packets_are_dropped_without_disrupting_valid_peers(
             let bad_cli_port = reserve_udp()?;
             let bad_client_addr = bad_cli_port.local_addr()?;
             let bad_client = Client::new(&config::Client {
-                local_addr: Some(bad_client_addr),
+                local_addr: bad_client_addr,
                 server_addr,
                 password: wrong_pass.to_owned(),
                 method,
                 mode: Mode::UdpOnly,
                 udp_associate_addr: None,
-                tun: None,
             })?;
 
             let srv_fut = pin!(async {
@@ -475,22 +455,20 @@ fn udp_associate_advertises_configured_addr_and_supports_override() {
             mode: Mode::UdpOnly,
         })?;
         let tcp_client = Client::new(&config::Client {
-            local_addr: Some(wildcard_tcp),
+            local_addr: wildcard_tcp,
             server_addr,
             password: password.clone(),
             method,
             mode: Mode::TcpOnly,
             udp_associate_addr: Some(advertised_addr),
-            tun: None,
         })?;
         let udp_client = Client::new(&config::Client {
-            local_addr: Some(udp_listen_addr),
+            local_addr: udp_listen_addr,
             server_addr,
             password,
             method,
             mode: Mode::UdpOnly,
             udp_associate_addr: None,
-            tun: None,
         })?;
 
         let srv_fut = pin!(async {
@@ -608,13 +586,12 @@ fn setup_udp_pair(
         mode: Mode::UdpOnly,
     })?;
     let client = Client::new(&config::Client {
-        local_addr: Some(client_addr),
+        local_addr: client_addr,
         server_addr,
         password,
         method,
         mode: Mode::UdpOnly,
         udp_associate_addr: None,
-        tun: None,
     })?;
     Ok((srv_port, cli_port, server, client, client_addr))
 }
@@ -653,13 +630,12 @@ fn ipv6_and_dual_stack_udp_relay_and_associate() {
             mode: Mode::UdpOnly,
         })?;
         let client = Client::new(&config::Client {
-            local_addr: Some(cli_bind),
+            local_addr: cli_bind,
             server_addr: srv_v6,
             password,
             method,
             mode: Mode::TcpAndUdp,
             udp_associate_addr: None,
-            tun: None,
         })?;
 
         let srv_fut = pin!(async {
