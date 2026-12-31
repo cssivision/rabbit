@@ -37,6 +37,9 @@ jobs:
 
   ios:
     runs-on: macos-latest
+    env:
+      # Keep cc-compiled C objects (e.g. blake3 NEON) and rustc's link target aligned.
+      IPHONEOS_DEPLOYMENT_TARGET: "13.0"
     strategy:
       fail-fast: false
       matrix:
@@ -59,6 +62,10 @@ jobs:
 
       - name: Build unit tests (${{ matrix.target }})
         run: cargo test --verbose --lib --no-run --target ${{ matrix.target }}
+
+      - name: Run unit tests on iOS simulator
+        if: matrix.target == 'aarch64-apple-ios-sim'
+        run: ./.github/scripts/ios-test.sh
 
       - name: Clippy (${{ matrix.target }})
         run: cargo clippy --lib --target ${{ matrix.target }} -- -D warnings
