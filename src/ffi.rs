@@ -104,6 +104,10 @@ impl Log for FfiLogger {
         if !self.enabled(record.metadata()) {
             return;
         }
+        // Hold the read guard for the whole callback so rabbit_set_logger's
+        // write lock waits for in-flight callbacks and the caller may free the
+        // context after replacing/clearing the logger. Callbacks must not call
+        // rabbit_set_logger or re-enter this logger (that would self-deadlock).
         let sink_guard = self.sink.read().unwrap_or_else(|e| e.into_inner());
         let Some(sink) = *sink_guard else {
             return;
@@ -158,6 +162,9 @@ pub extern "C" fn rabbit_last_error() -> *const c_char {
 /// # Safety
 /// If `callback` is `Some`, both `callback` and `context` must remain valid and thread-safe to
 /// invoke from any Rust thread until replaced or cleared by passing `None` / `RabbitLogLevel::OFF`.
+/// Replacing the logger waits for in-flight callbacks to finish. The callback must not call
+/// `rabbit_set_logger` or re-enter the Rust `log` facade from inside the callback; doing so would
+/// deadlock while it waits for itself to finish.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rabbit_set_logger(
     max_level: RabbitLogLevel,
@@ -178,6 +185,8 @@ pub unsafe extern "C" fn rabbit_set_logger(
         }),
         _ => None,
     };
+    // This write lock waits for in-flight callbacks; callbacks must not call
+    // this function (see FfiLogger::log) or they would wait on themselves.
     *FFI_LOGGER.sink.write().unwrap_or_else(|e| e.into_inner()) = next_sink;
     log::set_max_level(filter);
 }
@@ -299,7 +308,8 @@ pub unsafe extern "C" fn rabbit_tun_start(options: *const RabbitTunOptions) -> *
 ///
 /// # Safety
 /// - `tun` must be null or a valid pointer returned by `rabbit_tun_start` that has not yet been
-///   passed to `rabbit_tun_stop`.
+///   passed to `rabbit_tun_stop`. The caller must serialize this call with `rabbit_tun_stop`;
+///   concurrent stop/free may otherwise invalidate `tun` while it is being used.
 /// - `network`, if non-null, must point to a valid `RabbitNetwork` whose `dns_servers` is either
 ///   null or a valid NUL-terminated UTF-8 string.
 #[unsafe(no_mangle)]
@@ -339,7 +349,7 @@ pub unsafe extern "C" fn rabbit_tun_update_network(
 ///
 /// # Safety
 /// `tun` must be null or a valid pointer returned by `rabbit_tun_start` that has not already been
-/// stopped.
+/// stopped. The caller must serialize this call with `rabbit_tun_update_network`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rabbit_tun_stop(tun: *mut RabbitTun) {
     if tun.is_null() {

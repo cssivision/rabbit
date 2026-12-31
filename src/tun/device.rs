@@ -79,29 +79,12 @@ impl Device {
                 unsafe { libc::read(fd, buf.as_mut_ptr().cast(), buf.len()) }
             };
 
-            match cvt_ssize(rc) {
-                Ok(n) if self.af_header => {
-                    let Some(len) = n.checked_sub(AF_HEADER_LEN).filter(|&len| len > 0) else {
-                        log::debug!("dropping short TUN frame ({n}B)");
-                        continue;
-                    };
-                    let af_num = u32::from_be_bytes(af) as libc::c_int;
-                    let version = buf[0] >> 4;
-                    let valid = (af_num == libc::AF_INET && version == 4)
-                        || (af_num == libc::AF_INET6 && version == 6);
-                    if !valid {
-                        log::debug!(
-                            "dropping TUN frame with mismatched AF header (af={af_num}, ver={version})"
-                        );
-                        continue;
-                    }
-                    return Ok(len);
-                }
+            let n = match cvt_ssize(rc) {
                 Ok(0) => {
                     log::debug!("dropping empty TUN datagram");
                     continue;
                 }
-                Ok(n) => return Ok(n),
+                Ok(n) => n,
                 Err(e) if is_transient_recv_error(&e) => {
                     if e.kind() != io::ErrorKind::Interrupted {
                         log::debug!("dropping unreadable TUN frame: {e}");
@@ -109,13 +92,36 @@ impl Device {
                     continue;
                 }
                 Err(e) => return Err(e),
+            };
+
+            if !self.af_header {
+                return Ok(n);
             }
+
+            let Some(len) = n.checked_sub(AF_HEADER_LEN).filter(|&len| len > 0) else {
+                log::debug!("dropping short TUN frame ({n}B)");
+                continue;
+            };
+            let af_num = u32::from_be_bytes(af) as libc::c_int;
+            let version = buf[0] >> 4;
+            let valid = (af_num == libc::AF_INET && version == 4)
+                || (af_num == libc::AF_INET6 && version == 6);
+            if !valid {
+                log::debug!(
+                    "dropping TUN frame with mismatched AF header (af={af_num}, ver={version})"
+                );
+                continue;
+            }
+            return Ok(len);
         }
     }
 
     fn try_send_resilient(&self, pkt: &[u8]) -> io::Result<()> {
         match self.try_send(pkt) {
             Ok(()) => Ok(()),
+            // A full macOS AF_UNIX/SOCK_DGRAM reports ENOBUFS instead of EAGAIN.
+            // For the socketpair bridge this is backpressure, not a dropped packet:
+            // wait for writability through awak. utun keeps the drop policy below.
             Err(e) if !self.af_header && e.raw_os_error() == Some(libc::ENOBUFS) => {
                 Err(io::Error::new(io::ErrorKind::WouldBlock, e))
             }
@@ -222,9 +228,11 @@ fn cvt_ssize(rc: isize) -> io::Result<usize> {
 }
 
 fn is_transient_recv_error(err: &io::Error) -> bool {
+    // EAGAIN is intentionally not included: try_recv returns it to awak so the
+    // task waits for readability instead of retrying in a synchronous loop.
     matches!(
         err.raw_os_error(),
-        Some(libc::EINTR | libc::ENOBUFS | libc::ENOMEM)
+        Some(libc::EINTR) | Some(libc::ENOBUFS) | Some(libc::ENOMEM)
     )
 }
 
@@ -449,5 +457,23 @@ mod tests {
                 .unwrap();
             assert_eq!(&rx[..n], &valid);
         });
+    }
+
+    #[test]
+    fn transient_recv_errors_are_matched_per_errno() {
+        for errno in [libc::EINTR, libc::ENOMEM, libc::ENOBUFS] {
+            let err = io::Error::from_raw_os_error(errno);
+            assert!(
+                is_transient_recv_error(&err),
+                "errno {errno} must be retried by try_recv"
+            );
+        }
+        for errno in [libc::EAGAIN, libc::EBADF] {
+            let err = io::Error::from_raw_os_error(errno);
+            assert!(
+                !is_transient_recv_error(&err),
+                "errno {errno} must not be retried inside try_recv"
+            );
+        }
     }
 }

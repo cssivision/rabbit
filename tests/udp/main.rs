@@ -4,6 +4,7 @@ mod support;
 use std::io;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4};
 use std::pin::pin;
+use std::sync::Mutex;
 use std::time::Duration;
 
 use awak::net::{TcpStream, UdpSocket};
@@ -25,6 +26,16 @@ use support::{
 
 const TEST_TIMEOUT: Duration = Duration::from_secs(15);
 
+// awak's executor/reactor is process-wide. These tests wait for individual UDP datagrams,
+// so running independent block_on test runtimes in parallel can make them flaky.
+static TEST_LOCK: Mutex<()> = Mutex::new(());
+
+fn test_guard() -> std::sync::MutexGuard<'static, ()> {
+    TEST_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 cfg_if! {
     if #[cfg(any(
         target_os = "macos",
@@ -42,6 +53,7 @@ cfg_if! {
 
 #[test]
 fn udp_relay_across_cipher_families_and_isolates_peers() {
+    let _guard = test_guard();
     let echo = UdpEcho::start().unwrap();
     let echo_2 = UdpEcho::start().unwrap();
     let target = Address::Socket(echo.addr);
@@ -151,6 +163,7 @@ fn udp_relay_across_cipher_families_and_isolates_peers() {
 
 #[test]
 fn udp_large_datagrams_across_cipher_families() {
+    let _guard = test_guard();
     let echo = UdpEcho::start().unwrap();
     let target = Address::Socket(echo.addr);
 
@@ -201,6 +214,7 @@ fn udp_large_datagrams_across_cipher_families() {
 
 #[test]
 fn udp_multi_peer_concurrent_high_volume() {
+    let _guard = test_guard();
     const PEERS: usize = 16;
     const PACKETS_PER_PEER: usize = 100;
 
@@ -260,6 +274,7 @@ fn udp_multi_peer_concurrent_high_volume() {
 
 #[test]
 fn udp_wire_replays_are_dropped_in_both_directions() {
+    let _guard = test_guard();
     let echo = UdpEcho::start().unwrap();
     let target = Address::Socket(echo.addr);
     let method = Method::Blake3Aes128Gcm;
@@ -354,6 +369,7 @@ fn udp_wire_replays_are_dropped_in_both_directions() {
 
 #[test]
 fn udp_corrupt_and_wrong_key_packets_are_dropped_without_disrupting_valid_peers() {
+    let _guard = test_guard();
     let echo = UdpEcho::start().unwrap();
     let target = Address::Socket(echo.addr);
 
@@ -431,6 +447,7 @@ fn udp_corrupt_and_wrong_key_packets_are_dropped_without_disrupting_valid_peers(
 
 #[test]
 fn udp_associate_advertises_configured_addr_and_supports_override() {
+    let _guard = test_guard();
     let echo = UdpEcho::start().unwrap();
     let target = Address::Socket(echo.addr);
     let method = Method::Blake3Aes128Gcm;
@@ -511,6 +528,7 @@ fn udp_associate_advertises_configured_addr_and_supports_override() {
 
 #[test]
 fn tcp_and_udp_mode_serves_concurrent_traffic() {
+    let _guard = test_guard();
     let echo = UdpEcho::start().unwrap();
     let udp_target = Address::Socket(echo.addr);
     let method = Method::Blake3Aes256Gcm;
@@ -609,6 +627,7 @@ fn bind_local_udp(peer: SocketAddr) -> io::Result<UdpSocket> {
 
 #[test]
 fn ipv6_and_dual_stack_udp_relay_and_associate() {
+    let _guard = test_guard();
     let echo_v6 = UdpEcho::start_v6().unwrap();
     let echo_v4 = UdpEcho::start().unwrap();
     let target_v6 = Address::Socket(echo_v6.addr);
