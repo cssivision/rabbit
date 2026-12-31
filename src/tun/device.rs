@@ -116,6 +116,9 @@ impl Device {
     fn try_send_resilient(&self, pkt: &[u8]) -> io::Result<()> {
         match self.try_send(pkt) {
             Ok(()) => Ok(()),
+            Err(e) if !self.af_header && e.raw_os_error() == Some(libc::ENOBUFS) => {
+                Err(io::Error::new(io::ErrorKind::WouldBlock, e))
+            }
             Err(e) if is_transient_send_error(&e) => {
                 log::debug!("dropping outbound TUN packet ({}B): {e}", pkt.len());
                 Ok(())

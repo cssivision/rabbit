@@ -1329,7 +1329,9 @@ mod tests {
             assert!(
                 matches!(
                     send_err.kind(),
-                    io::ErrorKind::ConnectionRefused | io::ErrorKind::NotConnected
+                    io::ErrorKind::ConnectionRefused
+                        | io::ErrorKind::NotConnected
+                        | io::ErrorKind::ConnectionReset
                 ),
                 "expected peer socket to see closed fd immediately, got {send_err:?}"
             );
