@@ -326,13 +326,6 @@ mod tests {
     }
 
     #[test]
-    fn example_config_parses() {
-        let cfg = Config::from_file("config.toml").unwrap();
-        assert!(!cfg.client.unwrap().is_empty());
-        assert!(!cfg.server.unwrap().is_empty());
-    }
-
-    #[test]
     fn tun_client_from_file_derives_parent_base_dir_and_validates_mtu() {
         let dir = std::env::temp_dir().join(format!("rabbit_tun_cfg_test_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);

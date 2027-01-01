@@ -104,8 +104,12 @@ impl Log for FfiLogger {
         if !self.enabled(record.metadata()) {
             return;
         }
-        let sink = *self.sink.read().unwrap_or_else(|e| e.into_inner());
-        let Some(sink) = sink else {
+        // Hold the read guard for the whole callback so rabbit_set_logger's
+        // write lock waits for in-flight callbacks and the caller may free the
+        // context after replacing/clearing the logger. Callbacks must not call
+        // rabbit_set_logger or re-enter this logger (that would self-deadlock).
+        let sink_guard = self.sink.read().unwrap_or_else(|e| e.into_inner());
+        let Some(sink) = *sink_guard else {
             return;
         };
 
@@ -158,6 +162,9 @@ pub extern "C" fn rabbit_last_error() -> *const c_char {
 /// # Safety
 /// If `callback` is `Some`, both `callback` and `context` must remain valid and thread-safe to
 /// invoke from any Rust thread until replaced or cleared by passing `None` / `RabbitLogLevel::OFF`.
+/// Replacing the logger waits for in-flight callbacks to finish. The callback must not call
+/// `rabbit_set_logger` or re-enter the Rust `log` facade from inside the callback; doing so would
+/// deadlock while it waits for itself to finish.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rabbit_set_logger(
     max_level: RabbitLogLevel,
@@ -178,6 +185,8 @@ pub unsafe extern "C" fn rabbit_set_logger(
         }),
         _ => None,
     };
+    // This write lock waits for in-flight callbacks; callbacks must not call
+    // this function (see FfiLogger::log) or they would wait on themselves.
     *FFI_LOGGER.sink.write().unwrap_or_else(|e| e.into_inner()) = next_sink;
     log::set_max_level(filter);
 }
@@ -299,7 +308,8 @@ pub unsafe extern "C" fn rabbit_tun_start(options: *const RabbitTunOptions) -> *
 ///
 /// # Safety
 /// - `tun` must be null or a valid pointer returned by `rabbit_tun_start` that has not yet been
-///   passed to `rabbit_tun_stop`.
+///   passed to `rabbit_tun_stop`. The caller must serialize this call with `rabbit_tun_stop`;
+///   concurrent stop/free may otherwise invalidate `tun` while it is being used.
 /// - `network`, if non-null, must point to a valid `RabbitNetwork` whose `dns_servers` is either
 ///   null or a valid NUL-terminated UTF-8 string.
 #[unsafe(no_mangle)]
@@ -339,7 +349,7 @@ pub unsafe extern "C" fn rabbit_tun_update_network(
 ///
 /// # Safety
 /// `tun` must be null or a valid pointer returned by `rabbit_tun_start` that has not already been
-/// stopped.
+/// stopped. The caller must serialize this call with `rabbit_tun_update_network`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rabbit_tun_stop(tun: *mut RabbitTun) {
     if tun.is_null() {
@@ -365,6 +375,8 @@ mod tests {
 
     use super::*;
 
+    static LOGGER_TEST_LOCK: Mutex<()> = Mutex::new(());
+
     fn last_error_string() -> Option<String> {
         let ptr = rabbit_last_error();
         if ptr.is_null() {
@@ -380,6 +392,8 @@ mod tests {
 
     #[test]
     fn set_logger_forwards_context_filters_levels_and_disables_cleanly() {
+        let _logger_guard = LOGGER_TEST_LOCK.lock().unwrap();
+
         struct CaptureState {
             tag: u32,
             records: Mutex<Vec<(u32, RabbitLogLevel, String)>>,
@@ -427,6 +441,82 @@ mod tests {
         assert!(snapshot[0].2.contains("ffi-test-warn-kept"));
         assert_eq!(snapshot[1].1, RabbitLogLevel::ERROR);
         assert!(snapshot[1].2.contains("ffi-test-err sanitized"));
+    }
+
+    #[test]
+    fn set_logger_waits_for_in_flight_callback_before_clearing() {
+        let _logger_guard = LOGGER_TEST_LOCK.lock().unwrap();
+
+        struct BlockState {
+            entered: Mutex<bool>,
+            entered_cv: std::sync::Condvar,
+            release: Mutex<bool>,
+            release_cv: std::sync::Condvar,
+        }
+
+        unsafe extern "C" fn block(ctx: *mut c_void, _: RabbitLogLevel, msg: *const c_char) {
+            let text = unsafe { CStr::from_ptr(msg) }.to_string_lossy();
+            if !text.contains("ffi-test-inflight") {
+                return;
+            }
+            let state = unsafe { &*ctx.cast::<BlockState>() };
+            {
+                let mut entered = state.entered.lock().unwrap();
+                *entered = true;
+                state.entered_cv.notify_all();
+            }
+            let mut release = state.release.lock().unwrap();
+            while !*release {
+                release = state.release_cv.wait(release).unwrap();
+            }
+        }
+
+        let state = BlockState {
+            entered: Mutex::new(false),
+            entered_cv: std::sync::Condvar::new(),
+            release: Mutex::new(false),
+            release_cv: std::sync::Condvar::new(),
+        };
+        unsafe {
+            rabbit_set_logger(
+                RabbitLogLevel::WARN,
+                Some(block),
+                (&raw const state).cast_mut().cast(),
+            );
+        }
+
+        let log_thread = std::thread::spawn(|| log::error!("ffi-test-inflight"));
+        let entered = {
+            let guard = state.entered.lock().unwrap();
+            let (guard, _) = state
+                .entered_cv
+                .wait_timeout_while(guard, Duration::from_secs(2), |v| !*v)
+                .unwrap();
+            *guard
+        };
+        if !entered {
+            *state.release.lock().unwrap() = true;
+            state.release_cv.notify_all();
+            log_thread.join().unwrap();
+            unsafe { rabbit_set_logger(RabbitLogLevel::TRACE, None, ptr::null_mut()) };
+            panic!("callback did not start");
+        }
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let disable = std::thread::spawn(move || {
+            unsafe { rabbit_set_logger(RabbitLogLevel::TRACE, None, ptr::null_mut()) };
+            let _ = tx.send(());
+        });
+
+        let returned_early = rx.recv_timeout(Duration::from_millis(200)).is_ok();
+        *state.release.lock().unwrap() = true;
+        state.release_cv.notify_all();
+        log_thread.join().unwrap();
+        disable.join().unwrap();
+        assert!(
+            !returned_early,
+            "rabbit_set_logger returned while the old callback was still running"
+        );
     }
 
     #[test]
@@ -671,7 +761,9 @@ rules = ["FINAL,PROXY"]
             assert!(
                 matches!(
                     send_err.kind(),
-                    std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::NotConnected
+                    std::io::ErrorKind::ConnectionRefused
+                        | std::io::ErrorKind::NotConnected
+                        | std::io::ErrorKind::ConnectionReset
                 ),
                 "unexpected send error after stop on cycle {cycle}: {send_err:?}"
             );

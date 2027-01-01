@@ -100,6 +100,23 @@ file and runs until interrupted.
 RUST_LOG=info ./rabbit -c config.toml
 ```
 
+# iOS
+
+The library also builds as a staticlib for iOS. Build and test the unit tests
+on an iOS simulator:
+
+```sh
+rustup target add aarch64-apple-ios aarch64-apple-ios-sim
+IPHONEOS_DEPLOYMENT_TARGET=13.0 cargo build --lib --target aarch64-apple-ios
+./.github/scripts/ios-test.sh
+```
+
+The iOS CI job sets `IPHONEOS_DEPLOYMENT_TARGET=13.0` so cc-compiled
+dependencies (such as blake3's NEON code) and the Rust link step use the same
+deployment target. When building from Xcode, make sure its deployment target
+is also passed to Cargo; `.github/scripts/ios-test.sh` defaults to 13.0 when the
+variable is not already set.
+
 # Licenses
 
 All source code is licensed under the [MIT License](https://github.com/cssivision/rabbit/blob/master/LICENSE).
